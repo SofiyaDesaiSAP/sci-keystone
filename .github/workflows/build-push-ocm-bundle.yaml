@@ -242,6 +242,7 @@ jobs:
 
       - name: Pull ocm-controller chart
         run: |
+          mkdir -p /tmp/ocm-ctrl charts
           helm pull oci://ghcr.io/open-component-model/kubernetes/controller/chart \
             --version "${OCM_CONTROLLER_VERSION}" \
             --destination /tmp/ocm-ctrl/
