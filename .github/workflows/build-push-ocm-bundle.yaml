@@ -235,7 +235,7 @@ jobs:
 
       - name: Pull kro chart
         run: |
-          helm pull oci://ghcr.io/kro-run/kro/charts/kro \
+          helm pull oci://ghcr.io/kro-run/kro \
             --version "${KRO_VERSION}" \
             --destination charts/
           echo "Pulled kro-${KRO_VERSION}.tgz"
