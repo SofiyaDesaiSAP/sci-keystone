@@ -193,21 +193,24 @@ jobs:
 
       - name: Pull vault chart
         run: |
-          mkdir -p charts
+          mkdir -p /tmp/vault-chart charts
           helm repo add hashicorp https://helm.releases.hashicorp.com 2>/dev/null || true
           helm repo update
           helm pull hashicorp/vault \
             --version "${VAULT_VERSION}" \
-            --destination charts/
+            --destination /tmp/vault-chart/
+          mv /tmp/vault-chart/*.tgz charts/vault-${VAULT_VERSION}.tgz
           echo "Pulled vault-${VAULT_VERSION}.tgz"
 
       - name: Pull external-secrets chart
         run: |
+          mkdir -p /tmp/eso-chart
           helm repo add external-secrets https://charts.external-secrets.io 2>/dev/null || true
           helm repo update
           helm pull external-secrets/external-secrets \
             --version "${ESO_VERSION}" \
-            --destination charts/
+            --destination /tmp/eso-chart/
+          mv /tmp/eso-chart/*.tgz charts/external-secrets-${ESO_VERSION}.tgz
           echo "Pulled external-secrets-${ESO_VERSION}.tgz"
 
       - name: Package rabbitmq chart
@@ -225,22 +228,25 @@ jobs:
           helm pull jetstack/cert-manager \
             --version "${CERT_MANAGER_VERSION}" \
             --destination /tmp/cert-manager-chart/
-          ls /tmp/cert-manager-chart/
           mv /tmp/cert-manager-chart/*.tgz charts/cert-manager-${CERT_MANAGER_VERSION}.tgz
           echo "Pulled cert-manager-${CERT_MANAGER_VERSION}.tgz"
 
       - name: Pull flux chart
         run: |
+          mkdir -p /tmp/flux-chart
           helm pull oci://ghcr.io/fluxcd-community/charts/flux2 \
             --version "${FLUX_VERSION}" \
-            --destination charts/
+            --destination /tmp/flux-chart/
+          mv /tmp/flux-chart/*.tgz charts/flux2-${FLUX_VERSION}.tgz
           echo "Pulled flux2-${FLUX_VERSION}.tgz"
 
       - name: Pull kro chart
         run: |
+          mkdir -p /tmp/kro-chart
           helm pull oci://registry.k8s.io/kro/charts/kro \
             --version "${KRO_VERSION}" \
-            --destination charts/
+            --destination /tmp/kro-chart/
+          mv /tmp/kro-chart/*.tgz charts/kro-${KRO_VERSION}.tgz
           echo "Pulled kro-${KRO_VERSION}.tgz"
 
       - name: Pull ocm-controller chart
@@ -253,10 +259,7 @@ jobs:
           echo "Pulled ocm-controller-${OCM_CONTROLLER_VERSION}.tgz"
 
       - name: Expose charts to OCM (symlink repo-root charts/ into ocm/)
-        run: |
-          ln -sf "$(pwd)/charts" ocm/charts
-          echo "=== charts/ contents ===" && ls -la charts/
-          echo "=== ocm/charts symlink ===" && ls -la ocm/charts/
+        run: ln -sf "$(pwd)/charts" ocm/charts
 
       - name: Build prerequisites OCM bundle
         run: |
