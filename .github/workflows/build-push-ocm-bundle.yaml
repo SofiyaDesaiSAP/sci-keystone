@@ -235,16 +235,17 @@ jobs:
 
       - name: Pull kro chart
         run: |
-          helm pull oci://ghcr.io/kro-run/kro/kro \
+          helm pull oci://registry.k8s.io/kro/charts/kro \
             --version "${KRO_VERSION}" \
             --destination charts/
           echo "Pulled kro-${KRO_VERSION}.tgz"
 
       - name: Pull ocm-controller chart
         run: |
-          helm pull oci://ghcr.io/open-component-model/helm/ocm-controller \
+          helm pull oci://ghcr.io/open-component-model/kubernetes/controller/chart \
             --version "${OCM_CONTROLLER_VERSION}" \
-            --destination charts/
+            --destination /tmp/ocm-ctrl/
+          mv /tmp/ocm-ctrl/*.tgz charts/ocm-controller-${OCM_CONTROLLER_VERSION}.tgz
           echo "Pulled ocm-controller-${OCM_CONTROLLER_VERSION}.tgz"
 
       - name: Expose charts to OCM (symlink repo-root charts/ into ocm/)
