@@ -219,11 +219,14 @@ jobs:
 
       - name: Pull cert-manager chart
         run: |
+          mkdir -p /tmp/cert-manager-chart charts
           helm repo add jetstack https://charts.jetstack.io 2>/dev/null || true
           helm repo update
           helm pull jetstack/cert-manager \
             --version "${CERT_MANAGER_VERSION}" \
-            --destination charts/
+            --destination /tmp/cert-manager-chart/
+          ls /tmp/cert-manager-chart/
+          mv /tmp/cert-manager-chart/*.tgz charts/cert-manager-${CERT_MANAGER_VERSION}.tgz
           echo "Pulled cert-manager-${CERT_MANAGER_VERSION}.tgz"
 
       - name: Pull flux chart
@@ -250,7 +253,10 @@ jobs:
           echo "Pulled ocm-controller-${OCM_CONTROLLER_VERSION}.tgz"
 
       - name: Expose charts to OCM (symlink repo-root charts/ into ocm/)
-        run: ln -sf "$(pwd)/charts" ocm/charts
+        run: |
+          ln -sf "$(pwd)/charts" ocm/charts
+          echo "=== charts/ contents ===" && ls -la charts/
+          echo "=== ocm/charts symlink ===" && ls -la ocm/charts/
 
       - name: Build prerequisites OCM bundle
         run: |
