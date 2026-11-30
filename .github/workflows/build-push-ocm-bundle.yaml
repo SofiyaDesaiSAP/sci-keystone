@@ -242,7 +242,7 @@ jobs:
 
       - name: Pull ocm-controller chart
         run: |
-          helm pull oci://ghcr.io/open-component-model/ocm-controller \
+          helm pull oci://ghcr.io/open-component-model/helm/ocm-controller \
             --version "${OCM_CONTROLLER_VERSION}" \
             --destination charts/
           echo "Pulled ocm-controller-${OCM_CONTROLLER_VERSION}.tgz"
