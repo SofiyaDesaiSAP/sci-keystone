@@ -107,7 +107,7 @@ spec:
   # ─── Keystone OCIRepository ───────────────────────────────────────────────────
   - id: keystoneOCIRepo
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1
+      apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
       metadata:
         name: keystone-oci
@@ -190,7 +190,7 @@ spec:
   # ─── Seeder OCIRepository ─────────────────────────────────────────────────────
   - id: seederOCIRepo
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1
+      apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
       metadata:
         name: seeder-oci

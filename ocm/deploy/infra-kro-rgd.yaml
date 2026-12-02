@@ -90,7 +90,7 @@ spec:
 
   - id: vaultOCIRepo
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1
+      apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
       metadata:
         name: vault-oci
@@ -171,7 +171,7 @@ spec:
 
   - id: esoOCIRepo
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1
+      apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
       metadata:
         name: eso-oci
@@ -241,7 +241,7 @@ spec:
 
   - id: rabbitmqOCIRepo
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1
+      apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
       metadata:
         name: rabbitmq-oci
