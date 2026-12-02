@@ -58,9 +58,13 @@ spec:
         namespace: monsoon3
       spec:
         interval: 10m
-        url: "oci://${schema.spec.onSiteRegistry}"
-        secretRef:
-          name: "${schema.spec.registrySecretName}"
+        repositorySpec:
+          type: OCIRegistry
+          baseUrl: "${schema.spec.onSiteRegistry}"
+        ocmConfig:
+          - kind: Secret
+            name: "${schema.spec.registrySecretName}"
+            policy: DoNotPropagate
 
   # ─── OCM Component ────────────────────────────────────────────────────────────
   - id: keystoneComponent
