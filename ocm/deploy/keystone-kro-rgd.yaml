@@ -75,6 +75,7 @@ spec:
         name: keystone-component
         namespace: monsoon3
       spec:
+        interval: 10m
         component: ocm.software/sap/keystone
         semver: "${schema.spec.componentVersion}"
         repositoryRef:
@@ -92,7 +93,6 @@ spec:
         name: keystone-chart-resource
         namespace: monsoon3
       spec:
-        interval: 10m
         componentRef:
           name: "${keystoneComponent.metadata.name}"
         resource:
@@ -176,7 +176,6 @@ spec:
         name: seeder-chart-resource
         namespace: monsoon3
       spec:
-        interval: 10m
         componentRef:
           name: "${keystoneComponent.metadata.name}"
         resource:
