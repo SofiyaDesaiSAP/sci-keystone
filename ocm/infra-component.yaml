@@ -117,6 +117,41 @@ components:
           mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
           compress: false
 
+      - name: cert-manager-controller-image
+        type: ociArtifact
+        version: ${CERT_MANAGER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "quay.io/jetstack/cert-manager-controller:v${CERT_MANAGER_VERSION}"
+
+      - name: cert-manager-webhook-image
+        type: ociArtifact
+        version: ${CERT_MANAGER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "quay.io/jetstack/cert-manager-webhook:v${CERT_MANAGER_VERSION}"
+
+      - name: cert-manager-cainjector-image
+        type: ociArtifact
+        version: ${CERT_MANAGER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "quay.io/jetstack/cert-manager-cainjector:v${CERT_MANAGER_VERSION}"
+
+      - name: cert-manager-startupapicheck-image
+        type: ociArtifact
+        version: ${CERT_MANAGER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "quay.io/jetstack/cert-manager-startupapicheck:v${CERT_MANAGER_VERSION}"
+
+      - name: cert-manager-acmesolver-image
+        type: ociArtifact
+        version: ${CERT_MANAGER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "quay.io/jetstack/cert-manager-acmesolver:v${CERT_MANAGER_VERSION}"
+
 
   # ─── Flux ─────────────────────────────────────────────────────────────────────
   - name: ocm.software/sap/keystone/infra/flux
@@ -135,6 +170,48 @@ components:
           path: charts/flux2-${FLUX_VERSION}.tgz
           mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
           compress: false
+
+      - name: flux-source-controller-image
+        type: ociArtifact
+        version: ${FLUX_SOURCE_CONTROLLER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "ghcr.io/fluxcd/source-controller:${FLUX_SOURCE_CONTROLLER_VERSION}"
+
+      - name: flux-helm-controller-image
+        type: ociArtifact
+        version: ${FLUX_HELM_CONTROLLER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "ghcr.io/fluxcd/helm-controller:${FLUX_HELM_CONTROLLER_VERSION}"
+
+      - name: flux-kustomize-controller-image
+        type: ociArtifact
+        version: ${FLUX_KUSTOMIZE_CONTROLLER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "ghcr.io/fluxcd/kustomize-controller:${FLUX_KUSTOMIZE_CONTROLLER_VERSION}"
+
+      - name: flux-notification-controller-image
+        type: ociArtifact
+        version: ${FLUX_NOTIFICATION_CONTROLLER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "ghcr.io/fluxcd/notification-controller:${FLUX_NOTIFICATION_CONTROLLER_VERSION}"
+
+      - name: flux-image-reflector-controller-image
+        type: ociArtifact
+        version: ${FLUX_IMAGE_REFLECTOR_CONTROLLER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "ghcr.io/fluxcd/image-reflector-controller:${FLUX_IMAGE_REFLECTOR_CONTROLLER_VERSION}"
+
+      - name: flux-image-automation-controller-image
+        type: ociArtifact
+        version: ${FLUX_IMAGE_AUTOMATION_CONTROLLER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "ghcr.io/fluxcd/image-automation-controller:${FLUX_IMAGE_AUTOMATION_CONTROLLER_VERSION}"
 
 
   # ─── kro ──────────────────────────────────────────────────────────────────────
@@ -155,6 +232,13 @@ components:
           mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
           compress: false
 
+      - name: kro-image
+        type: ociArtifact
+        version: ${KRO_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "registry.k8s.io/kro/kro:v${KRO_VERSION}"
+
 
   # ─── OCM controller ───────────────────────────────────────────────────────────
   - name: ocm.software/sap/keystone/infra/ocm-controller
@@ -173,6 +257,13 @@ components:
           path: charts/ocm-controller-${OCM_CONTROLLER_VERSION}.tgz
           mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
           compress: false
+
+      - name: ocm-controller-image
+        type: ociArtifact
+        version: ${OCM_CONTROLLER_VERSION}
+        access:
+          type: ociArtifact
+          imageReference: "ghcr.io/open-component-model/kubernetes/controller:${OCM_CONTROLLER_VERSION}"
 
 
   # ─── Umbrella / infra top-level component ─────────────────────────────────────

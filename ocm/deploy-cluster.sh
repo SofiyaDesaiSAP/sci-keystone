@@ -85,7 +85,7 @@ _bootstrap_tool() {
   ver=$(ocm get componentversion \
     --repo "oci://${ON_SITE_INFRA_REGISTRY}" "${component}" \
     -o json \
-    | jq -r '[.items[].metadata.version] | sort | last // empty') || true
+    | jq -r '[.items[].component.version] | sort | last // empty') || true
   [[ -n "${ver}" ]] || die "${release}: cannot find component ${component} in ${ON_SITE_INFRA_REGISTRY}. Has deploy.yaml run successfully? (tip: ocm transfer needs --recursive for sub-components)"
 
   local chart="${TMP}/bootstrap/${release}.tgz"
@@ -95,9 +95,24 @@ _bootstrap_tool() {
   ocm download resources \
     --repo "oci://${ON_SITE_INFRA_REGISTRY}" \
     "${component}:${ver}" "${resource}" \
-    --download-handler helm \
     -O "${chart}" \
   || die "${release}: chart download failed. Check registry credentials and that the bundle was transferred."
+
+  # Adopt any CRDs that exist without Helm ownership (from previous partial runs)
+  # so that helm upgrade --install can manage them without failing.
+  local chart_crds
+  chart_crds=$(helm show crds "${chart}" 2>/dev/null | grep "^  name:" | awk '{print $2}' || true)
+  for crd_name in ${chart_crds}; do
+    if kubectl get crd "${crd_name}" >/dev/null 2>&1; then
+      kubectl annotate crd "${crd_name}" \
+        meta.helm.sh/release-name="${release}" \
+        meta.helm.sh/release-namespace="${ns}" \
+        --overwrite 2>/dev/null || true
+      kubectl label crd "${crd_name}" \
+        app.kubernetes.io/managed-by=Helm \
+        --overwrite 2>/dev/null || true
+    fi
+  done
 
   helm upgrade --install "${release}" "${chart}" \
     --namespace "${ns}" --create-namespace \
@@ -166,12 +181,7 @@ _bootstrap_tool cert-manager \
 _bootstrap_tool ocm-system \
   "ocm.software/sap/keystone/infra/ocm-controller" \
   "ocm-controller-chart" \
-  "ocm-controller" \
-  --set tlsCert.generateTlsCert=true
-
-echo "  Waiting for ocm-registry-tls-certs secret (required before Flux)..."
-until kubectl get secret ocm-registry-tls-certs -n ocm-system >/dev/null 2>&1; do sleep 3; done
-ok "ocm-registry-tls-certs secret present"
+  "ocm-controller"
 
 # 3. Flux — provides OCIRepository and HelmRelease CRDs used by kro RGDs
 _bootstrap_tool flux-system \
