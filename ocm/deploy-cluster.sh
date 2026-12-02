@@ -259,17 +259,35 @@ sleep 15
 kubectl annotate ocirepository --all -n monsoon3 \
   reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite 2>/dev/null || true
 
-echo "Waiting for vault HelmRelease (up to 8m)..."
-kubectl wait helmrelease/vault --namespace vault \
+# kro creates HelmReleases in monsoon3 (targetNamespace is where Helm deploys the chart,
+# not where the HelmRelease object lives). Wait for each HelmRelease to be created first,
+# then wait for it to be Ready.
+echo "Waiting for HelmRelease/vault to be created by kro..."
+until kubectl get helmrelease vault -n monsoon3 >/dev/null 2>&1; do
+  echo "  waiting for HelmRelease/vault..."
+  sleep 10
+done
+echo "Waiting for vault HelmRelease to be Ready (up to 8m)..."
+kubectl wait helmrelease/vault --namespace monsoon3 \
   --for=condition=Ready --timeout=480s
 ok "vault ready"
 
-echo "Waiting for external-secrets HelmRelease (up to 8m)..."
-kubectl wait helmrelease/external-secrets --namespace external-secrets \
+echo "Waiting for HelmRelease/eso to be created by kro..."
+until kubectl get helmrelease eso -n monsoon3 >/dev/null 2>&1; do
+  echo "  waiting for HelmRelease/eso..."
+  sleep 10
+done
+echo "Waiting for eso HelmRelease to be Ready (up to 8m)..."
+kubectl wait helmrelease/eso --namespace monsoon3 \
   --for=condition=Ready --timeout=480s
 ok "external-secrets ready"
 
-echo "Waiting for rabbitmq HelmRelease (up to 8m)..."
+echo "Waiting for HelmRelease/rabbitmq to be created by kro..."
+until kubectl get helmrelease rabbitmq -n monsoon3 >/dev/null 2>&1; do
+  echo "  waiting for HelmRelease/rabbitmq..."
+  sleep 10
+done
+echo "Waiting for rabbitmq HelmRelease to be Ready (up to 8m)..."
 kubectl wait helmrelease/rabbitmq --namespace monsoon3 \
   --for=condition=Ready --timeout=480s
 ok "rabbitmq ready"
