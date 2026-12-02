@@ -205,21 +205,29 @@ for ns in monsoon3 vault external-secrets; do
 done
 
 # ── Step 3: Create registry pull secret ───────────────────────────────────────
+# Always create the secret — OCM controller and Flux resolve secretRef at startup
+# and will fail if the secret is absent, even when the registry allows anonymous pull.
+# For anonymous pull we create a placeholder with empty auths so controllers skip auth.
 step "Step 3 — Creating registry pull secret"
-if [[ -n "${KEPPEL_TOKEN}" ]]; then
-  REGISTRY_HOST="${ON_SITE_KEYSTONE_REGISTRY%%/*}"
-  for ns in monsoon3 vault external-secrets; do
+REGISTRY_HOST="${ON_SITE_KEYSTONE_REGISTRY%%/*}"
+for ns in monsoon3 vault external-secrets; do
+  if [[ -n "${KEPPEL_TOKEN}" ]]; then
     kubectl create secret docker-registry keystone-ocm-registry-creds \
       --namespace "${ns}" \
       --docker-server="${REGISTRY_HOST}" \
       --docker-username="${KEPPEL_USER}" \
       --docker-password="${KEPPEL_TOKEN}" \
       --dry-run=client -o yaml | kubectl apply -f -
-  done
-  ok "Registry secret keystone-ocm-registry-creds created in monsoon3, vault, external-secrets"
-else
-  ok "Skipping registry secret (anonymous pulls)"
-fi
+  else
+    # Empty dockerconfigjson — controllers find no credentials and fall back to anonymous pull.
+    kubectl create secret generic keystone-ocm-registry-creds \
+      --namespace "${ns}" \
+      --from-literal='.dockerconfigjson={"auths":{}}' \
+      --type=kubernetes.io/dockerconfigjson \
+      --dry-run=client -o yaml | kubectl apply -f -
+  fi
+done
+ok "Registry secret keystone-ocm-registry-creds ready in monsoon3, vault, external-secrets"
 
 # ── Step 4: Apply stub CRDs ────────────────────────────────────────────────────
 step "Step 4 — Applying stub CRDs"

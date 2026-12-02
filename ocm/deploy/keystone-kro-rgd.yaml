@@ -57,10 +57,10 @@ spec:
         name: keystone-repository
         namespace: monsoon3
       spec:
-        repositoryRef:
-          url: "oci://${schema.spec.onSiteRegistry}"
-          secretRef:
-            name: "${schema.spec.registrySecretName}"
+        interval: 10m
+        url: "oci://${schema.spec.onSiteRegistry}"
+        secretRef:
+          name: "${schema.spec.registrySecretName}"
 
   # ─── OCM Component ────────────────────────────────────────────────────────────
   - id: keystoneComponent
