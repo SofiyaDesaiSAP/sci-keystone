@@ -152,11 +152,22 @@ echo "  DB_BACKUP_AUTH_URL        = ${DB_BACKUP_AUTH_URL}"
 echo "  DB_BACKUP_CONTAINER       = ${DB_BACKUP_CONTAINER}"
 echo "  DB_BACKUP_CREDENTIAL_ID   = ${DB_BACKUP_CREDENTIAL_ID}"
 
-# Log in to Keppel so both docker and OCM CLI can pull from it
+# Log in to Keppel so docker, helm (OCI push), and OCM CLI can all authenticate.
+# helm registry login is separate from docker login — both are needed.
 if [[ -n "${KEPPEL_TOKEN}" ]]; then
   REGISTRY_HOST="${ON_SITE_INFRA_REGISTRY%%/*}"
   echo "${KEPPEL_TOKEN}" | docker login "${REGISTRY_HOST}" \
     -u "${KEPPEL_USER}" --password-stdin
+  echo "${KEPPEL_TOKEN}" | helm registry login "${REGISTRY_HOST}" \
+    -u "${KEPPEL_USER}" --password-stdin
+  # Also log in to keystone registry host if it differs (e.g. separate Keppel instance)
+  KEYSTONE_HOST="${ON_SITE_KEYSTONE_REGISTRY%%/*}"
+  if [[ "${KEYSTONE_HOST}" != "${REGISTRY_HOST}" ]]; then
+    echo "${KEPPEL_TOKEN}" | docker login "${KEYSTONE_HOST}" \
+      -u "${KEPPEL_USER}" --password-stdin
+    echo "${KEPPEL_TOKEN}" | helm registry login "${KEYSTONE_HOST}" \
+      -u "${KEPPEL_USER}" --password-stdin
+  fi
   ok "Logged in to ${REGISTRY_HOST}"
 fi
 
@@ -300,8 +311,7 @@ ok "RGDs applied, CRDs registered"
 # can discover them by semver. This is a one-time staging step per chart version.
 step "Step 6 — Staging infra charts from Keppel and deploying InfraStack"
 
-INFRA_REGISTRY_HOST="${ON_SITE_INFRA_REGISTRY%%/*}"
-INFRA_HELM_CHARTS_BASE="${INFRA_REGISTRY_HOST}/keystone-helm-charts"
+INFRA_HELM_CHARTS_BASE="${ON_SITE_INFRA_REGISTRY}/keystone-helm-charts"
 
 # docker login (done above) also authenticates helm push to the same registry host.
 _stage_chart "${ON_SITE_INFRA_REGISTRY}" "ocm.software/sap/keystone/infra/vault"    "vault-chart"    "${INFRA_HELM_CHARTS_BASE}"
@@ -468,8 +478,7 @@ ok "keystone-helm-values and seeder-values secrets present"
 # ── Step 8: Stage keystone charts and deploy KeystoneStack ───────────────────
 step "Step 8 — Staging keystone charts from Keppel and deploying KeystoneStack"
 
-KEYSTONE_REGISTRY_HOST="${ON_SITE_KEYSTONE_REGISTRY%%/*}"
-KEYSTONE_HELM_CHARTS_BASE="${KEYSTONE_REGISTRY_HOST}/keystone-charts"
+KEYSTONE_HELM_CHARTS_BASE="${ON_SITE_KEYSTONE_REGISTRY}/keystone-charts"
 
 _stage_chart "${ON_SITE_KEYSTONE_REGISTRY}" "ocm.software/sap/keystone/core" "keystone-chart" "${KEYSTONE_HELM_CHARTS_BASE}"
 _stage_chart "${ON_SITE_KEYSTONE_REGISTRY}" "ocm.software/sap/keystone/core" "seeder-chart"   "${KEYSTONE_HELM_CHARTS_BASE}"
