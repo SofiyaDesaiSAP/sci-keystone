@@ -153,21 +153,33 @@ echo "  DB_BACKUP_CONTAINER       = ${DB_BACKUP_CONTAINER}"
 echo "  DB_BACKUP_CREDENTIAL_ID   = ${DB_BACKUP_CREDENTIAL_ID}"
 
 # Log in to Keppel so docker, helm (OCI push), and OCM CLI can all authenticate.
-# helm registry login is separate from docker login — both are needed.
+# helm registry login stores to osxkeychain on macOS, which helm's OCI client
+# does not read back. Write directly to Helm's registry config instead.
 if [[ -n "${KEPPEL_TOKEN}" ]]; then
   REGISTRY_HOST="${ON_SITE_INFRA_REGISTRY%%/*}"
   echo "${KEPPEL_TOKEN}" | docker login "${REGISTRY_HOST}" \
     -u "${KEPPEL_USER}" --password-stdin
-  echo "${KEPPEL_TOKEN}" | helm registry login "${REGISTRY_HOST}" \
-    -u "${KEPPEL_USER}" --password-stdin
-  # Also log in to keystone registry host if it differs (e.g. separate Keppel instance)
+
+  # Write plain-text auth directly to Helm's OCI registry config.
+  # This is what helm push reads — bypasses osxkeychain / credential helpers.
+  HELM_REG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/helm/registry"
+  mkdir -p "${HELM_REG_DIR}"
+  AUTH_B64=$(printf '%s:%s' "${KEPPEL_USER}" "${KEPPEL_TOKEN}" | base64 | tr -d '\n')
+  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${REGISTRY_HOST}" "${AUTH_B64}" \
+    > "${HELM_REG_DIR}/config.json"
+
+  # Also handle keystone registry if it is on a different host
   KEYSTONE_HOST="${ON_SITE_KEYSTONE_REGISTRY%%/*}"
   if [[ "${KEYSTONE_HOST}" != "${REGISTRY_HOST}" ]]; then
     echo "${KEPPEL_TOKEN}" | docker login "${KEYSTONE_HOST}" \
       -u "${KEPPEL_USER}" --password-stdin
-    echo "${KEPPEL_TOKEN}" | helm registry login "${KEYSTONE_HOST}" \
-      -u "${KEPPEL_USER}" --password-stdin
+    # Merge into config (same creds — same Keppel token, different host)
+    jq --arg h "${KEYSTONE_HOST}" --arg a "${AUTH_B64}" \
+      '.auths[$h] = {"auth": $a}' "${HELM_REG_DIR}/config.json" \
+      > "${HELM_REG_DIR}/config.json.tmp" \
+      && mv "${HELM_REG_DIR}/config.json.tmp" "${HELM_REG_DIR}/config.json"
   fi
+
   ok "Logged in to ${REGISTRY_HOST}"
 fi
 
@@ -313,7 +325,7 @@ step "Step 6 — Staging infra charts from Keppel and deploying InfraStack"
 
 INFRA_HELM_CHARTS_BASE="${ON_SITE_INFRA_REGISTRY}/keystone-helm-charts"
 
-# docker login (done above) also authenticates helm push to the same registry host.
+# Helm OCI credentials written to ${HELM_REG_DIR}/config.json at login (above) are used here.
 _stage_chart "${ON_SITE_INFRA_REGISTRY}" "ocm.software/sap/keystone/infra/vault"    "vault-chart"    "${INFRA_HELM_CHARTS_BASE}"
 _stage_chart "${ON_SITE_INFRA_REGISTRY}" "ocm.software/sap/keystone/infra/eso"      "eso-chart"      "${INFRA_HELM_CHARTS_BASE}"
 _stage_chart "${ON_SITE_INFRA_REGISTRY}" "ocm.software/sap/keystone/infra/rabbitmq" "rabbitmq-chart" "${INFRA_HELM_CHARTS_BASE}"
