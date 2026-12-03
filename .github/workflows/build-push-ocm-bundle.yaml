@@ -67,6 +67,11 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
 
+      - name: Login to JFrog OCI (for helm push)
+        run: |
+          echo "${{ secrets.ARTIFACTORY_TOKEN }}" | helm registry login "${CENTRAL_REGISTRY}" \
+            -u "${{ secrets.ARTIFACTORY_USER }}" --password-stdin
+
       - name: Pull keystone chart from Keppel
         run: |
           mkdir -p charts
@@ -109,6 +114,11 @@ jobs:
           helm package $TMPDIR/openstack-seeder --destination charts/
           rm -rf $TMPDIR
           echo "Patched openstack-seeder-${SEEDER_VERSION}.tgz"
+
+      - name: Push charts to JFrog OCI
+        run: |
+          helm push charts/keystone-${KEYSTONE_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
+          helm push charts/openstack-seeder-${SEEDER_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
 
       - name: Expose charts to OCM (symlink repo-root charts/ into ocm/)
         run: ln -sf "$(pwd)/charts" ocm/charts
@@ -191,6 +201,11 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
 
+      - name: Login to JFrog OCI (for helm push)
+        run: |
+          echo "${{ secrets.ARTIFACTORY_TOKEN }}" | helm registry login "${CENTRAL_REGISTRY}" \
+            -u "${{ secrets.ARTIFACTORY_USER }}" --password-stdin
+
       - name: Pull vault chart
         run: |
           mkdir -p /tmp/vault-chart charts
@@ -257,6 +272,12 @@ jobs:
             --destination /tmp/ocm-ctrl/
           mv /tmp/ocm-ctrl/*.tgz charts/ocm-controller-${OCM_CONTROLLER_VERSION}.tgz
           echo "Pulled ocm-controller-${OCM_CONTROLLER_VERSION}.tgz"
+
+      - name: Push app charts to JFrog OCI
+        run: |
+          helm push charts/vault-${VAULT_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
+          helm push charts/external-secrets-${ESO_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
+          helm push charts/rabbitmq-${RABBITMQ_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
 
       - name: Expose charts to OCM (symlink repo-root charts/ into ocm/)
         run: ln -sf "$(pwd)/charts" ocm/charts

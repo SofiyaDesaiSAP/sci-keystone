@@ -40,7 +40,7 @@
 #   DB_BACKUP_CONTAINER           Swift container name (default: keystone-db-backup)
 #
 # TOOLS REQUIRED (must be on PATH):
-#   kubectl, helm, ocm (v0.48+), jq
+#   kubectl, ocm (v0.48+), jq
 
 set -euo pipefail
 
@@ -131,7 +131,7 @@ done
 [[ -d "ocm/deploy" ]] || die "Run this script from the repo root (ocm/deploy/ not found)"
 [[ -d "eso" ]]        || die "eso/ directory not found — run from repo root"
 
-for tool in kubectl helm ocm jq; do
+for tool in kubectl ocm jq; do
   command -v "${tool}" >/dev/null 2>&1 || die "Required tool '${tool}' not found on PATH"
 done
 
@@ -152,32 +152,17 @@ echo "  DB_BACKUP_AUTH_URL        = ${DB_BACKUP_AUTH_URL}"
 echo "  DB_BACKUP_CONTAINER       = ${DB_BACKUP_CONTAINER}"
 echo "  DB_BACKUP_CREDENTIAL_ID   = ${DB_BACKUP_CREDENTIAL_ID}"
 
-# Log in to Keppel so docker, helm (OCI push), and OCM CLI can all authenticate.
-# helm registry login stores to osxkeychain on macOS, which helm's OCI client
-# does not read back. Write directly to Helm's registry config instead.
+# Log in to Keppel so docker and OCM CLI can authenticate.
 if [[ -n "${KEPPEL_TOKEN}" ]]; then
   REGISTRY_HOST="${ON_SITE_INFRA_REGISTRY%%/*}"
   echo "${KEPPEL_TOKEN}" | docker login "${REGISTRY_HOST}" \
     -u "${KEPPEL_USER}" --password-stdin
-
-  # Write plain-text auth directly to Helm's OCI registry config.
-  # This is what helm push reads — bypasses osxkeychain / credential helpers.
-  HELM_REG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/helm/registry"
-  mkdir -p "${HELM_REG_DIR}"
-  AUTH_B64=$(printf '%s:%s' "${KEPPEL_USER}" "${KEPPEL_TOKEN}" | base64 | tr -d '\n')
-  printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${REGISTRY_HOST}" "${AUTH_B64}" \
-    > "${HELM_REG_DIR}/config.json"
 
   # Also handle keystone registry if it is on a different host
   KEYSTONE_HOST="${ON_SITE_KEYSTONE_REGISTRY%%/*}"
   if [[ "${KEYSTONE_HOST}" != "${REGISTRY_HOST}" ]]; then
     echo "${KEPPEL_TOKEN}" | docker login "${KEYSTONE_HOST}" \
       -u "${KEPPEL_USER}" --password-stdin
-    # Merge into config (same creds — same Keppel token, different host)
-    jq --arg h "${KEYSTONE_HOST}" --arg a "${AUTH_B64}" \
-      '.auths[$h] = {"auth": $a}' "${HELM_REG_DIR}/config.json" \
-      > "${HELM_REG_DIR}/config.json.tmp" \
-      && mv "${HELM_REG_DIR}/config.json.tmp" "${HELM_REG_DIR}/config.json"
   fi
 
   ok "Logged in to ${REGISTRY_HOST}"
@@ -220,50 +205,6 @@ _bootstrap_tool kro-system \
   "kro"
 
 ok "All platform tools ready"
-
-# _stage_chart: download a Helm chart from an OCM component in Keppel and push it as a
-# proper OCI Helm image to the helm-charts staging path so Flux OCIRepository can consume it.
-#
-# This separates OCM (distribution) from Flux (upgrade lifecycle):
-#   - OCM stores charts as content-addressed blobs in component-descriptors/ (air-gap safe).
-#   - helm push creates a tag-addressable OCI Helm image that Flux's semver watcher can find.
-#
-# Usage: _stage_chart <ocm-registry> <component> <ocm-resource> <helm-charts-oci-base>
-# Example: _stage_chart "${ON_SITE_INFRA_REGISTRY}" ocm.software/sap/keystone/infra/vault vault-chart keppel.xxx/keystone-helm-charts
-_stage_chart() {
-  local registry="$1" component="$2" resource="$3" helm_base="$4"
-
-  local ver
-  ver=$(ocm get componentversion \
-    --repo "oci://${registry}" "${component}" \
-    -o json \
-    | jq -r '[.items[].component.version] | sort | last // empty') || true
-  [[ -n "${ver}" ]] || die "${resource}: cannot find component ${component} in ${registry}"
-
-  local chart="${TMP}/charts/${resource}.tgz"
-  mkdir -p "${TMP}/charts"
-
-  echo "  Downloading ${resource} ${ver} from Keppel..."
-  ocm download resources \
-    --repo "oci://${registry}" \
-    "${component}:${ver}" "${resource}" \
-    -O "${chart}" \
-    || die "${resource}: chart download failed — check credentials and that deploy.yaml has run"
-
-  echo "  Staging ${resource} ${ver} → oci://${helm_base} for Flux..."
-  local push_out
-  if push_out=$(helm push "${chart}" "oci://${helm_base}" 2>&1); then
-    ok "${resource} ${ver} staged to ${helm_base}"
-  else
-    # Treat "already exists / digest unchanged" as success — same content, safe to continue.
-    if echo "${push_out}" | grep -qiE "already exists|digest|conflict"; then
-      ok "${resource} ${ver} already staged at ${helm_base} (skipped)"
-    else
-      echo "${push_out}" >&2
-      die "${resource}: helm push failed"
-    fi
-  fi
-}
 
 # ── Step 2: Create namespaces ─────────────────────────────────────────────────
 step "Step 2 — Creating namespaces"
@@ -317,23 +258,15 @@ for crd in keystonestacks.kro.run infrastacks.kro.run; do
 done
 ok "RGDs applied, CRDs registered"
 
-# ── Step 6: Stage infra charts and deploy InfraStack ──────────────────────────
-# Charts are pulled from Keppel's OCM component-descriptors via `ocm download resources`,
-# then pushed as proper OCI Helm images to keystone-helm-charts/ so Flux OCIRepository
-# can discover them by semver. This is a one-time staging step per chart version.
-step "Step 6 — Staging infra charts from Keppel and deploying InfraStack"
-
-INFRA_HELM_CHARTS_BASE="${ON_SITE_INFRA_REGISTRY}/keystone-helm-charts"
-
-# Helm OCI credentials written to ${HELM_REG_DIR}/config.json at login (above) are used here.
-_stage_chart "${ON_SITE_INFRA_REGISTRY}" "ocm.software/sap/keystone/infra/vault"    "vault-chart"    "${INFRA_HELM_CHARTS_BASE}"
-_stage_chart "${ON_SITE_INFRA_REGISTRY}" "ocm.software/sap/keystone/infra/eso"      "eso-chart"      "${INFRA_HELM_CHARTS_BASE}"
-_stage_chart "${ON_SITE_INFRA_REGISTRY}" "ocm.software/sap/keystone/infra/rabbitmq" "rabbitmq-chart" "${INFRA_HELM_CHARTS_BASE}"
+# ── Step 6: Deploy InfraStack ─────────────────────────────────────────────────
+# Charts land in the on-site registry as proper OCI artifacts after `ocm transfer --copy-resources`.
+# The OCM controller resolves resource.access.toOCI() and feeds the URL to Flux OCIRepository.
+# No manual staging step needed.
+step "Step 6 — Deploying InfraStack"
 
 echo "Applying InfraStack kro instance..."
 sed \
   -e "s|<on-site-infra-registry>|${ON_SITE_INFRA_REGISTRY}|g" \
-  -e "s|<infra-helm-charts-base>|${INFRA_HELM_CHARTS_BASE}|g" \
   ocm/deploy/infra-instance.yaml | kubectl apply -f -
 
 # Give kro a moment to create the OCIRepositories, then trigger immediate reconciliation
@@ -487,18 +420,12 @@ kubectl get secret seeder-values -n monsoon3 -o name \
   || die "seeder-values secret missing — check ESO logs"
 ok "keystone-helm-values and seeder-values secrets present"
 
-# ── Step 8: Stage keystone charts and deploy KeystoneStack ───────────────────
-step "Step 8 — Staging keystone charts from Keppel and deploying KeystoneStack"
-
-KEYSTONE_HELM_CHARTS_BASE="${ON_SITE_KEYSTONE_REGISTRY}/keystone-charts"
-
-_stage_chart "${ON_SITE_KEYSTONE_REGISTRY}" "ocm.software/sap/keystone/core" "keystone-chart" "${KEYSTONE_HELM_CHARTS_BASE}"
-_stage_chart "${ON_SITE_KEYSTONE_REGISTRY}" "ocm.software/sap/keystone/core" "seeder-chart"   "${KEYSTONE_HELM_CHARTS_BASE}"
+# ── Step 8: Deploy KeystoneStack ─────────────────────────────────────────────
+step "Step 8 — Deploying KeystoneStack"
 
 echo "Applying KeystoneStack kro instance..."
 sed \
   -e "s|<on-site-keystone-registry>|${ON_SITE_KEYSTONE_REGISTRY}|g" \
-  -e "s|<keystone-helm-charts-base>|${KEYSTONE_HELM_CHARTS_BASE}|g" \
   ocm/deploy/keystone-instance.yaml | kubectl apply -f -
 
 # Trigger immediate OCIRepository reconciliation after kro creates them.

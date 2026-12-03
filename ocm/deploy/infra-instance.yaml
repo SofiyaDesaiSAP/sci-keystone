@@ -6,7 +6,6 @@ metadata:
 spec:
   # deploy-cluster.sh substitutes placeholders at deploy time.
   onSiteRegistry: <on-site-infra-registry>
-  helmChartsBase: <infra-helm-charts-base>
   registrySecretName: keystone-ocm-registry-creds
   vaultChartVersion: "0.28.1"
   esoChartVersion: "0.10.7"
@@ -14,6 +13,6 @@ spec:
   enableVault: true
   enableEso: true
   enableRabbitmq: true
-  # suspend: false → Flux upgrades automatically when new chart version is staged to helmChartsBase.
+  # suspend: false → Flux upgrades automatically when a new chart version is transferred to the on-site registry.
   # suspend: true  → Flux waits; patch this field to false (or re-apply) to release the upgrade.
   suspend: false

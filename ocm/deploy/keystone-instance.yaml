@@ -6,12 +6,11 @@ metadata:
 spec:
   # deploy-cluster.sh substitutes placeholders at deploy time.
   onSiteRegistry: <on-site-keystone-registry>
-  helmChartsBase: <keystone-helm-charts-base>
   registrySecretName: keystone-ocm-registry-creds
   keystoneChartVersion: "0.13.3"
   seederChartVersion: "0.1.0"
   valuesSecretName: keystone-helm-values
   seederValuesSecretName: seeder-values
-  # suspend: false → Flux upgrades automatically when new chart version is staged to helmChartsBase.
+  # suspend: false → Flux upgrades automatically when a new chart version is transferred to the on-site registry.
   # suspend: true  → Flux waits; patch this field to false (or re-apply) to release the upgrade.
   suspend: false

@@ -1,12 +1,15 @@
 # kro ResourceGraphDefinition — KeystoneStack
 #
-# Charts are staged to helmChartsBase (a dedicated OCI path in Keppel) by deploy-cluster.sh
-# using `ocm download resources` + `helm push` before this instance is applied.
-# Flux OCIRepository watches helmChartsBase/<chart> with semver for upgrade lifecycle.
+# Resource graph: Repository → Component → Resource (additionalStatusFields) → OCIRepository → HelmRelease
+#
+# Charts are stored as ociArtifact in the OCM component. After `ocm transfer --copy-resources`,
+# they land in the on-site registry at the original OCI path.
+# resource.access.toOCI() exposes the resolved registry/repository/digest so Flux can pull
+# the chart without any manual staging step.
 #
 # Upgrade gate:
 #   suspend: true  → Flux waits; patch to false (or update kro instance) to release
-#   suspend: false → Flux upgrades automatically when new version appears in helmChartsBase
+#   suspend: false → Flux upgrades automatically when a new chart version is transferred
 #
 # Usage:
 #   kubectl apply -k ocm/deploy/
@@ -21,14 +24,11 @@ spec:
     apiVersion: v1alpha1
     kind: KeystoneStack
     spec:
-      # onSiteRegistry: full OCM registry path used for container image references.
+      # onSiteRegistry: OCM registry path in the on-site Keppel.
       # Example: keppel.eu-nl-1.cloud.sap/cloud-infrastructure-release-management
       onSiteRegistry: "string"
-      # helmChartsBase: OCI base path where charts are staged by deploy-cluster.sh.
-      # Example: keppel.eu-nl-1.cloud.sap/keystone-charts
-      helmChartsBase: "string"
       registrySecretName: "string"
-      # Chart versions — must match what deploy-cluster.sh staged to helmChartsBase.
+      # Semver versions used as lower bounds for OCM Component resolution.
       keystoneChartVersion: "string"
       seederChartVersion: "string"
       valuesSecretName: "string"
@@ -39,12 +39,69 @@ spec:
 
   resources:
 
+  # ─── OCM Repository ───────────────────────────────────────────────────────────
+  - id: keystoneRepository
+    readyWhen:
+      - "${keystoneRepository.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
+    template:
+      apiVersion: delivery.ocm.software/v1alpha1
+      kind: Repository
+      metadata:
+        name: keystone-repository
+        namespace: monsoon3
+      spec:
+        interval: 10m
+        repositorySpec:
+          baseUrl: "${schema.spec.onSiteRegistry}"
+          type: OCIRegistry
+        ocmConfig:
+          - kind: Secret
+            name: "${schema.spec.registrySecretName}"
+            policy: Propagate
+
+  # ─── OCM Component ────────────────────────────────────────────────────────────
+  - id: keystoneComponent
+    readyWhen:
+      - "${keystoneComponent.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
+    template:
+      apiVersion: delivery.ocm.software/v1alpha1
+      kind: Component
+      metadata:
+        name: keystone-component
+        namespace: monsoon3
+      spec:
+        interval: 10m
+        component: ocm.software/sap/keystone/core
+        semver: ">=${schema.spec.keystoneChartVersion}"
+        repositoryRef:
+          name: "${keystoneRepository.metadata.name}"
+
   # ─── Keystone ─────────────────────────────────────────────────────────────────
+  - id: keystoneChartResource
+    readyWhen:
+      - "${keystoneChartResource.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
+    template:
+      apiVersion: delivery.ocm.software/v1alpha1
+      kind: Resource
+      metadata:
+        name: keystone-chart-resource
+        namespace: monsoon3
+      spec:
+        interval: 10m
+        componentRef:
+          name: "${keystoneComponent.metadata.name}"
+        resource:
+          byReference:
+            resource:
+              name: keystone-chart
+        additionalStatusFields:
+          oci: resource.access.toOCI()
+
   - id: keystoneOCIRepo
     readyWhen:
       - "${keystoneOCIRepo.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1beta2
+      apiVersion: source.toolkit.fluxcd.io/v1
       kind: OCIRepository
       metadata:
         name: keystone-oci
@@ -52,9 +109,9 @@ spec:
       spec:
         interval: 10m
         suspend: "${schema.spec.suspend}"
-        url: "oci://${schema.spec.helmChartsBase}/keystone"
+        url: "oci://${keystoneChartResource.status.additional.oci.registry}/${keystoneChartResource.status.additional.oci.repository}"
         ref:
-          semver: ">=${schema.spec.keystoneChartVersion}"
+          digest: "${keystoneChartResource.status.additional.oci.digest}"
         secretRef:
           name: "${schema.spec.registrySecretName}"
         layerSelector:
@@ -104,11 +161,31 @@ spec:
             - name: "${schema.spec.registrySecretName}"
 
   # ─── Seeder ───────────────────────────────────────────────────────────────────
+  - id: seederChartResource
+    readyWhen:
+      - "${seederChartResource.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
+    template:
+      apiVersion: delivery.ocm.software/v1alpha1
+      kind: Resource
+      metadata:
+        name: seeder-chart-resource
+        namespace: monsoon3
+      spec:
+        interval: 10m
+        componentRef:
+          name: "${keystoneComponent.metadata.name}"
+        resource:
+          byReference:
+            resource:
+              name: seeder-chart
+        additionalStatusFields:
+          oci: resource.access.toOCI()
+
   - id: seederOCIRepo
     readyWhen:
       - "${seederOCIRepo.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1beta2
+      apiVersion: source.toolkit.fluxcd.io/v1
       kind: OCIRepository
       metadata:
         name: seeder-oci
@@ -116,9 +193,9 @@ spec:
       spec:
         interval: 10m
         suspend: "${schema.spec.suspend}"
-        url: "oci://${schema.spec.helmChartsBase}/openstack-seeder"
+        url: "oci://${seederChartResource.status.additional.oci.registry}/${seederChartResource.status.additional.oci.repository}"
         ref:
-          semver: ">=${schema.spec.seederChartVersion}"
+          digest: "${seederChartResource.status.additional.oci.digest}"
         secretRef:
           name: "${schema.spec.registrySecretName}"
         layerSelector:
