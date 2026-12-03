@@ -72,6 +72,23 @@ jobs:
           echo "${{ secrets.ARTIFACTORY_TOKEN }}" | helm registry login "${CENTRAL_REGISTRY}" \
             -u "${{ secrets.ARTIFACTORY_USER }}" --password-stdin
 
+      - name: Configure OCM credentials for JFrog
+        run: |
+          jq -n \
+            --arg host "${CENTRAL_REGISTRY}" \
+            --arg user "${{ secrets.ARTIFACTORY_USER }}" \
+            --arg pass "${{ secrets.ARTIFACTORY_TOKEN }}" \
+            '{
+              "type": "generic.config.ocm.software/v1",
+              "configurations": [{
+                "type": "credentials.config.ocm.software/v1",
+                "consumers": [{
+                  "identity": {"type": "OCIRegistry", "hostname": $host},
+                  "credentials": [{"type": "Credentials", "properties": {"username": $user, "password": $pass}}]
+                }]
+              }]
+            }' > "${HOME}/.ocmconfig"
+
       - name: Pull keystone chart from Keppel
         run: |
           mkdir -p charts
@@ -205,6 +222,23 @@ jobs:
         run: |
           echo "${{ secrets.ARTIFACTORY_TOKEN }}" | helm registry login "${CENTRAL_REGISTRY}" \
             -u "${{ secrets.ARTIFACTORY_USER }}" --password-stdin
+
+      - name: Configure OCM credentials for JFrog
+        run: |
+          jq -n \
+            --arg host "${CENTRAL_REGISTRY}" \
+            --arg user "${{ secrets.ARTIFACTORY_USER }}" \
+            --arg pass "${{ secrets.ARTIFACTORY_TOKEN }}" \
+            '{
+              "type": "generic.config.ocm.software/v1",
+              "configurations": [{
+                "type": "credentials.config.ocm.software/v1",
+                "consumers": [{
+                  "identity": {"type": "OCIRegistry", "hostname": $host},
+                  "credentials": [{"type": "Credentials", "properties": {"username": $user, "password": $pass}}]
+                }]
+              }]
+            }' > "${HOME}/.ocmconfig"
 
       - name: Pull vault chart
         run: |
