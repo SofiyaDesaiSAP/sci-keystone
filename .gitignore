@@ -26,7 +26,6 @@ testbin/*
 
 # OCM build artifacts
 ocm-greenhouse 
-key1-kubeconfig.yaml
 kubeconfig-for-shoot.yaml
 demo-script.md
 
@@ -66,8 +65,5 @@ public
 # OCM build artifacts
 ocm/charts/
 vault/vault-init.json
-vault/vault-init.json
-vault/vault-init.json
 harbor/
-test-key-kubeconfig.yaml
-greenhouse.yaml
+test-key2-kubeconfig.yaml
