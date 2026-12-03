@@ -4,12 +4,14 @@ metadata:
   name: keystone
   namespace: monsoon3
 spec:
-  # onSiteRegistry: OCI registry where keystone OCM bundle is stored.
-  # deploy-cluster.sh substitutes <on-site-keystone-registry> at deploy time.
-  # Example: keppel.eu-nl-1.cloud.sap/cloud-infrastructure-release-management
+  # deploy-cluster.sh substitutes placeholders at deploy time.
   onSiteRegistry: <on-site-keystone-registry>
+  helmChartsBase: <keystone-helm-charts-base>
   registrySecretName: keystone-ocm-registry-creds
-  componentVersion: ">=0.13.3"
+  keystoneChartVersion: "0.13.3"
+  seederChartVersion: "0.1.0"
   valuesSecretName: keystone-helm-values
   seederValuesSecretName: seeder-values
-  suspend: false   # set to true to gate upgrades; patch to false to release
+  # suspend: false → Flux upgrades automatically when new chart version is staged to helmChartsBase.
+  # suspend: true  → Flux waits; patch this field to false (or re-apply) to release the upgrade.
+  suspend: false

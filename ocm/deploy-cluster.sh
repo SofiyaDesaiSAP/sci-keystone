@@ -72,6 +72,7 @@ _vault() { kubectl exec "${VAULT_POD}" -n "${VAULT_NS}" -- env VAULT_TOKEN="${RO
 # Skips if any Running pod already exists in the target namespace (idempotent).
 # Usage: _bootstrap_tool <namespace> <ocm-component> <ocm-resource> <helm-release> [helm-flags...]
 _bootstrap_tool() {
+
   local ns="$1" component="$2" resource="$3" release="$4"
   shift 4
 
@@ -197,6 +198,50 @@ _bootstrap_tool kro-system \
 
 ok "All platform tools ready"
 
+# _stage_chart: download a Helm chart from an OCM component in Keppel and push it as a
+# proper OCI Helm image to the helm-charts staging path so Flux OCIRepository can consume it.
+#
+# This separates OCM (distribution) from Flux (upgrade lifecycle):
+#   - OCM stores charts as content-addressed blobs in component-descriptors/ (air-gap safe).
+#   - helm push creates a tag-addressable OCI Helm image that Flux's semver watcher can find.
+#
+# Usage: _stage_chart <ocm-registry> <component> <ocm-resource> <helm-charts-oci-base>
+# Example: _stage_chart "${ON_SITE_INFRA_REGISTRY}" ocm.software/sap/keystone/infra/vault vault-chart keppel.xxx/keystone-helm-charts
+_stage_chart() {
+  local registry="$1" component="$2" resource="$3" helm_base="$4"
+
+  local ver
+  ver=$(ocm get componentversion \
+    --repo "oci://${registry}" "${component}" \
+    -o json \
+    | jq -r '[.items[].component.version] | sort | last // empty') || true
+  [[ -n "${ver}" ]] || die "${resource}: cannot find component ${component} in ${registry}"
+
+  local chart="${TMP}/charts/${resource}.tgz"
+  mkdir -p "${TMP}/charts"
+
+  echo "  Downloading ${resource} ${ver} from Keppel..."
+  ocm download resources \
+    --repo "oci://${registry}" \
+    "${component}:${ver}" "${resource}" \
+    -O "${chart}" \
+    || die "${resource}: chart download failed — check credentials and that deploy.yaml has run"
+
+  echo "  Staging ${resource} ${ver} → oci://${helm_base} for Flux..."
+  local push_out
+  if push_out=$(helm push "${chart}" "oci://${helm_base}" 2>&1); then
+    ok "${resource} ${ver} staged to ${helm_base}"
+  else
+    # Treat "already exists / digest unchanged" as success — same content, safe to continue.
+    if echo "${push_out}" | grep -qiE "already exists|digest|conflict"; then
+      ok "${resource} ${ver} already staged at ${helm_base} (skipped)"
+    else
+      echo "${push_out}" >&2
+      die "${resource}: helm push failed"
+    fi
+  fi
+}
+
 # ── Step 2: Create namespaces ─────────────────────────────────────────────────
 step "Step 2 — Creating namespaces"
 for ns in monsoon3 vault external-secrets; do
@@ -249,19 +294,39 @@ for crd in keystonestacks.kro.run infrastacks.kro.run; do
 done
 ok "RGDs applied, CRDs registered"
 
-# ── Step 6: Deploy InfraStack (vault + eso + rabbitmq) ────────────────────────
-step "Step 6 — Applying InfraStack instance"
-sed "s|<on-site-infra-registry>|${ON_SITE_INFRA_REGISTRY}|g" \
+# ── Step 6: Stage infra charts and deploy InfraStack ──────────────────────────
+# Charts are pulled from Keppel's OCM component-descriptors via `ocm download resources`,
+# then pushed as proper OCI Helm images to keystone-helm-charts/ so Flux OCIRepository
+# can discover them by semver. This is a one-time staging step per chart version.
+step "Step 6 — Staging infra charts from Keppel and deploying InfraStack"
+
+INFRA_REGISTRY_HOST="${ON_SITE_INFRA_REGISTRY%%/*}"
+INFRA_HELM_CHARTS_BASE="${INFRA_REGISTRY_HOST}/keystone-helm-charts"
+
+# docker login (done above) also authenticates helm push to the same registry host.
+_stage_chart "${ON_SITE_INFRA_REGISTRY}" "ocm.software/sap/keystone/infra/vault"    "vault-chart"    "${INFRA_HELM_CHARTS_BASE}"
+_stage_chart "${ON_SITE_INFRA_REGISTRY}" "ocm.software/sap/keystone/infra/eso"      "eso-chart"      "${INFRA_HELM_CHARTS_BASE}"
+_stage_chart "${ON_SITE_INFRA_REGISTRY}" "ocm.software/sap/keystone/infra/rabbitmq" "rabbitmq-chart" "${INFRA_HELM_CHARTS_BASE}"
+
+echo "Applying InfraStack kro instance..."
+sed \
+  -e "s|<on-site-infra-registry>|${ON_SITE_INFRA_REGISTRY}|g" \
+  -e "s|<infra-helm-charts-base>|${INFRA_HELM_CHARTS_BASE}|g" \
   ocm/deploy/infra-instance.yaml | kubectl apply -f -
 
-echo "Waiting for OCIRepository reconciliation to start..."
-sleep 15
-kubectl annotate ocirepository --all -n monsoon3 \
-  reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite 2>/dev/null || true
+# Give kro a moment to create the OCIRepositories, then trigger immediate reconciliation
+# so Flux doesn't wait up to interval (10m) before the first chart fetch.
+echo "Waiting for kro to create OCIRepositories..."
+sleep 10
+for ocirepo in vault-oci eso-oci rabbitmq-oci; do
+  until kubectl get ocirepository "${ocirepo}" -n monsoon3 >/dev/null 2>&1; do
+    echo "  waiting for OCIRepository/${ocirepo}..."
+    sleep 5
+  done
+  kubectl annotate ocirepository "${ocirepo}" -n monsoon3 \
+    reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite 2>/dev/null || true
+done
 
-# kro creates HelmReleases in monsoon3 (targetNamespace is where Helm deploys the chart,
-# not where the HelmRelease object lives). Wait for each HelmRelease to be created first,
-# then wait for it to be Ready.
 echo "Waiting for HelmRelease/vault to be created by kro..."
 until kubectl get helmrelease vault -n monsoon3 >/dev/null 2>&1; do
   echo "  waiting for HelmRelease/vault..."
@@ -400,10 +465,32 @@ kubectl get secret seeder-values -n monsoon3 -o name \
   || die "seeder-values secret missing — check ESO logs"
 ok "keystone-helm-values and seeder-values secrets present"
 
-# ── Step 8: Deploy KeystoneStack ──────────────────────────────────────────────
-step "Step 8 — Applying KeystoneStack instance"
-sed "s|<on-site-keystone-registry>|${ON_SITE_KEYSTONE_REGISTRY}|g" \
+# ── Step 8: Stage keystone charts and deploy KeystoneStack ───────────────────
+step "Step 8 — Staging keystone charts from Keppel and deploying KeystoneStack"
+
+KEYSTONE_REGISTRY_HOST="${ON_SITE_KEYSTONE_REGISTRY%%/*}"
+KEYSTONE_HELM_CHARTS_BASE="${KEYSTONE_REGISTRY_HOST}/keystone-charts"
+
+_stage_chart "${ON_SITE_KEYSTONE_REGISTRY}" "ocm.software/sap/keystone/core" "keystone-chart" "${KEYSTONE_HELM_CHARTS_BASE}"
+_stage_chart "${ON_SITE_KEYSTONE_REGISTRY}" "ocm.software/sap/keystone/core" "seeder-chart"   "${KEYSTONE_HELM_CHARTS_BASE}"
+
+echo "Applying KeystoneStack kro instance..."
+sed \
+  -e "s|<on-site-keystone-registry>|${ON_SITE_KEYSTONE_REGISTRY}|g" \
+  -e "s|<keystone-helm-charts-base>|${KEYSTONE_HELM_CHARTS_BASE}|g" \
   ocm/deploy/keystone-instance.yaml | kubectl apply -f -
+
+# Trigger immediate OCIRepository reconciliation after kro creates them.
+echo "Waiting for kro to create keystone OCIRepositories..."
+sleep 10
+for ocirepo in keystone-oci seeder-oci; do
+  until kubectl get ocirepository "${ocirepo}" -n monsoon3 >/dev/null 2>&1; do
+    echo "  waiting for OCIRepository/${ocirepo}..."
+    sleep 5
+  done
+  kubectl annotate ocirepository "${ocirepo}" -n monsoon3 \
+    reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite 2>/dev/null || true
+done
 
 echo "Waiting for HelmRelease/keystone to be created by kro..."
 until kubectl get helmrelease keystone -n monsoon3 >/dev/null 2>&1; do

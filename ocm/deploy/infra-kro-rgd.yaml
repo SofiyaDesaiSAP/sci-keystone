@@ -1,12 +1,12 @@
 # kro ResourceGraphDefinition — InfraStack
 #
-# Mirrors ocm-greenhouse/deploy/bootstrap-rgd.yaml for keystone infrastructure.
-# New OCM k8s toolkit API (v0.19.1): Repository → Component → Resource → OCIRepository → HelmRelease.
+# Charts are staged to helmChartsBase (a dedicated OCI path in Keppel) by deploy-cluster.sh
+# using `ocm download resources` + `helm push` before this instance is applied.
+# Flux OCIRepository watches helmChartsBase/<chart> with semver for upgrade lifecycle.
 #
-# Deploys (each gated by a boolean flag):
-#   vault      (from ocm.software/sap/keystone/infra/vault)
-#   eso        (from ocm.software/sap/keystone/infra/eso)
-#   rabbitmq   (from ocm.software/sap/keystone/infra/rabbitmq, dependsOn: eso)
+# Upgrade gate:
+#   suspend: true  → Flux waits; patch to false (or update kro instance) to release
+#   suspend: false → Flux upgrades automatically when new version appears in helmChartsBase
 #
 # Usage:
 #   kubectl apply -k ocm/deploy/
@@ -21,74 +21,28 @@ spec:
     apiVersion: v1alpha1
     kind: InfraStack
     spec:
+      # onSiteRegistry: full OCM registry path used for container image references.
+      # Example: keppel.eu-nl-1.cloud.sap/cloud-infrastructure-release-management
       onSiteRegistry: "string"
+      # helmChartsBase: OCI base path where charts are staged by deploy-cluster.sh.
+      # Example: keppel.eu-nl-1.cloud.sap/keystone-helm-charts
+      helmChartsBase: "string"
       registrySecretName: "string"
-      # componentVersion: semver for ocm.software/sap/keystone/infra, e.g. ">=1.0.0"
-      componentVersion: "string"
+      # Chart versions — must match what deploy-cluster.sh staged to helmChartsBase.
+      vaultChartVersion: "string"
+      esoChartVersion: "string"
+      rabbitmqChartVersion: "string"
       enableVault: "boolean"
       enableEso: "boolean"
       enableRabbitmq: "boolean"
-      # suspend: when true, all HelmReleases and OCIRepositories are suspended (manual gate).
       suspend: "boolean"
 
   resources:
 
-  # ─── OCM Repository ───────────────────────────────────────────────────────────
-  - id: infraRepository
-    readyWhen:
-      - "${infraRepository.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
-    template:
-      apiVersion: delivery.ocm.software/v1alpha1
-      kind: Repository
-      metadata:
-        name: infra-repository
-        namespace: monsoon3
-      spec:
-        interval: 10m
-        repositorySpec:
-          type: OCIRegistry
-          baseUrl: "${schema.spec.onSiteRegistry}"
-        ocmConfig:
-          - kind: Secret
-            name: "${schema.spec.registrySecretName}"
-            policy: DoNotPropagate
-
-  # ─── OCM Component ────────────────────────────────────────────────────────────
-  - id: infraComponent
-    template:
-      apiVersion: delivery.ocm.software/v1alpha1
-      kind: Component
-      metadata:
-        name: infra-component
-        namespace: monsoon3
-      spec:
-        interval: 10m
-        component: ocm.software/sap/keystone/infra
-        semver: "${schema.spec.componentVersion}"
-        repositoryRef:
-          name: "${infraRepository.metadata.name}"
-
   # ─── Vault ────────────────────────────────────────────────────────────────────
-  - id: vaultChartResource
-    template:
-      apiVersion: delivery.ocm.software/v1alpha1
-      kind: Resource
-      metadata:
-        name: vault-chart-resource
-        namespace: monsoon3
-      spec:
-        componentRef:
-          name: "${infraComponent.metadata.name}"
-        resource:
-          byReference:
-            resource:
-              name: vault-chart
-            referencePath:
-              - name: vault
-        additionalStatusFields:
-          oci: resource.access.toOCI()
-
   - id: vaultOCIRepo
+    readyWhen:
+      - "${vaultOCIRepo.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
     template:
       apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
@@ -98,9 +52,9 @@ spec:
       spec:
         interval: 10m
         suspend: "${schema.spec.suspend || !schema.spec.enableVault}"
-        url: "oci://${vaultChartResource.status.additional.oci.registry}/${vaultChartResource.status.additional.oci.repository}"
+        url: "oci://${schema.spec.helmChartsBase}/vault"
         ref:
-          digest: "${vaultChartResource.status.additional.oci.digest}"
+          semver: ">=${schema.spec.vaultChartVersion}"
         secretRef:
           name: "${schema.spec.registrySecretName}"
         layerSelector:
@@ -150,26 +104,9 @@ spec:
             enabled: true
 
   # ─── External Secrets Operator ────────────────────────────────────────────────
-  - id: esoChartResource
-    template:
-      apiVersion: delivery.ocm.software/v1alpha1
-      kind: Resource
-      metadata:
-        name: eso-chart-resource
-        namespace: monsoon3
-      spec:
-        componentRef:
-          name: "${infraComponent.metadata.name}"
-        resource:
-          byReference:
-            resource:
-              name: eso-chart
-            referencePath:
-              - name: eso
-        additionalStatusFields:
-          oci: resource.access.toOCI()
-
   - id: esoOCIRepo
+    readyWhen:
+      - "${esoOCIRepo.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
     template:
       apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
@@ -179,9 +116,9 @@ spec:
       spec:
         interval: 10m
         suspend: "${schema.spec.suspend || !schema.spec.enableEso}"
-        url: "oci://${esoChartResource.status.additional.oci.registry}/${esoChartResource.status.additional.oci.repository}"
+        url: "oci://${schema.spec.helmChartsBase}/external-secrets"
         ref:
-          digest: "${esoChartResource.status.additional.oci.digest}"
+          semver: ">=${schema.spec.esoChartVersion}"
         secretRef:
           name: "${schema.spec.registrySecretName}"
         layerSelector:
@@ -220,26 +157,9 @@ spec:
             repository: "${schema.spec.onSiteRegistry}/external-secrets/external-secrets"
 
   # ─── RabbitMQ ─────────────────────────────────────────────────────────────────
-  - id: rabbitmqChartResource
-    template:
-      apiVersion: delivery.ocm.software/v1alpha1
-      kind: Resource
-      metadata:
-        name: rabbitmq-chart-resource
-        namespace: monsoon3
-      spec:
-        componentRef:
-          name: "${infraComponent.metadata.name}"
-        resource:
-          byReference:
-            resource:
-              name: rabbitmq-chart
-            referencePath:
-              - name: rabbitmq
-        additionalStatusFields:
-          oci: resource.access.toOCI()
-
   - id: rabbitmqOCIRepo
+    readyWhen:
+      - "${rabbitmqOCIRepo.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
     template:
       apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
@@ -249,9 +169,9 @@ spec:
       spec:
         interval: 10m
         suspend: "${schema.spec.suspend || !schema.spec.enableRabbitmq}"
-        url: "oci://${rabbitmqChartResource.status.additional.oci.registry}/${rabbitmqChartResource.status.additional.oci.repository}"
+        url: "oci://${schema.spec.helmChartsBase}/rabbitmq"
         ref:
-          digest: "${rabbitmqChartResource.status.additional.oci.digest}"
+          semver: ">=${schema.spec.rabbitmqChartVersion}"
         secretRef:
           name: "${schema.spec.registrySecretName}"
         layerSelector:

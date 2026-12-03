@@ -4,13 +4,16 @@ metadata:
   name: infra
   namespace: monsoon3
 spec:
-  # onSiteRegistry: OCI registry where prerequisites OCM bundle is stored.
-  # deploy-cluster.sh substitutes <on-site-infra-registry> at deploy time.
-  # Example: keppel.eu-nl-1.cloud.sap/cloud-infrastructure-release-management
+  # deploy-cluster.sh substitutes placeholders at deploy time.
   onSiteRegistry: <on-site-infra-registry>
+  helmChartsBase: <infra-helm-charts-base>
   registrySecretName: keystone-ocm-registry-creds
-  componentVersion: ">=1.0.0"
+  vaultChartVersion: "0.28.1"
+  esoChartVersion: "0.10.7"
+  rabbitmqChartVersion: "1.2.0"
   enableVault: true
   enableEso: true
   enableRabbitmq: true
-  suspend: false   # set to true to gate upgrades; patch to false to release
+  # suspend: false → Flux upgrades automatically when new chart version is staged to helmChartsBase.
+  # suspend: true  → Flux waits; patch this field to false (or re-apply) to release the upgrade.
+  suspend: false
