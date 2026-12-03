@@ -43,7 +43,7 @@ jobs:
   # (label: sap-keppel) deployed inside the Gardener shoot cluster.
   build-keystone:
     name: Build and push keystone bundle
-    runs-on: sci-keystone-runner
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout

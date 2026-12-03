@@ -64,7 +64,7 @@ jobs:
     if: needs.check-trigger.outputs.should_run == 'true'
     # Requires SAP internal network to reach keppel.eu-nl-1.cloud.sap.
     # Use the ARC runner (label: sap-keppel) deployed in the Gardener shoot cluster.
-    runs-on: sci-keystone-runner
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
