@@ -46,7 +46,7 @@ set -euo pipefail
 
 # ── Defaults ─────────────────────────────────────────────────────────────────
 KEYSTONE_COMPONENT_VERSION="${KEYSTONE_COMPONENT_VERSION:->=0.13.3}"
-INFRA_COMPONENT_VERSION="${INFRA_COMPONENT_VERSION:->=1.1.0}"
+INFRA_COMPONENT_VERSION="${INFRA_COMPONENT_VERSION:->=1.2.1}"
 KEPPEL_USER="${KEPPEL_USER:-}"
 KEPPEL_TOKEN="${KEPPEL_TOKEN:-}"
 VAULT_INIT_FILE="${VAULT_INIT_FILE:-vault/vault-init.json}"
@@ -486,16 +486,16 @@ echo "=== HelmReleases (monsoon3) ==="
 kubectl get helmrelease -n monsoon3
 
 echo ""
-echo "=== HelmReleases (vault) ==="
-kubectl get helmrelease -n vault
-
-echo ""
-echo "=== HelmReleases (external-secrets) ==="
-kubectl get helmrelease -n external-secrets
-
-echo ""
 echo "=== Pods (monsoon3) ==="
 kubectl get pods -n monsoon3
+
+echo ""
+echo "=== Pods (vault) ==="
+kubectl get pods -n vault
+
+echo ""
+echo "=== Pods (external-secrets) ==="
+kubectl get pods -n external-secrets
 
 echo ""
 echo "=== KeystoneStack ==="
