@@ -307,11 +307,19 @@ jobs:
           mv /tmp/ocm-ctrl/*.tgz charts/ocm-controller-${OCM_CONTROLLER_VERSION}.tgz
           echo "Pulled ocm-controller-${OCM_CONTROLLER_VERSION}.tgz"
 
+      - name: Install oras
+        uses: oras-project/setup-oras@v1
+
       - name: Push app charts to JFrog OCI
         run: |
           helm push charts/vault-${VAULT_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
           helm push charts/external-secrets-${ESO_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
-          helm push charts/rabbitmq-${RABBITMQ_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
+          # helm push fails for rabbitmq (JFrog blob-copy 400); use oras instead
+          echo "${{ secrets.ARTIFACTORY_TOKEN }}" | oras login "${CENTRAL_REGISTRY}" \
+            -u "${{ secrets.ARTIFACTORY_USER }}" --password-stdin
+          oras push "${CENTRAL_REGISTRY}/charts/rabbitmq:${RABBITMQ_VERSION}" \
+            --config /dev/null:application/vnd.cncf.helm.config.v1+json \
+            "charts/rabbitmq-${RABBITMQ_VERSION}.tgz:application/vnd.cncf.helm.chart.content.v1.tar+gzip"
 
       - name: Expose charts to OCM (symlink repo-root charts/ into ocm/)
         run: ln -sf "$(pwd)/charts" ocm/charts
