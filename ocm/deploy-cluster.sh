@@ -317,15 +317,10 @@ fi
 ROOT_TOKEN=$(jq -r '.root_token'          "${VAULT_INIT_FILE}")
 UNSEAL_KEY=$(jq -r '.unseal_keys_b64[0]'  "${VAULT_INIT_FILE}")
 
-VAULT_SEALED=$(kubectl exec "${VAULT_POD}" -n "${VAULT_NS}" -- \
-  vault status -format=json 2>/dev/null | jq -r '.sealed' || echo "true")
-
-if [[ "${VAULT_SEALED}" == "true" ]]; then
-  kubectl exec "${VAULT_POD}" -n "${VAULT_NS}" -- vault operator unseal "${UNSEAL_KEY}"
-  ok "Vault unsealed"
-else
-  ok "Vault already unsealed"
-fi
+# Always run unseal — idempotent (no-op if already unsealed, succeeds if sealed).
+# Avoids a fragile sealed-state check that can misfire under set -o pipefail.
+kubectl exec "${VAULT_POD}" -n "${VAULT_NS}" -- vault operator unseal "${UNSEAL_KEY}"
+ok "Vault unsealed"
 
 kubectl exec "${VAULT_POD}" -n "${VAULT_NS}" -- \
   env VAULT_TOKEN="${ROOT_TOKEN}" \
