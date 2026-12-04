@@ -292,27 +292,8 @@ kubectl wait helmrelease/vault --namespace monsoon3 \
   --for=condition=Ready --timeout=480s
 ok "vault ready"
 
-echo "Waiting for HelmRelease/eso to be created by kro..."
-until kubectl get helmrelease eso -n monsoon3 >/dev/null 2>&1; do
-  echo "  waiting for HelmRelease/eso..."
-  sleep 10
-done
-echo "Waiting for eso HelmRelease to be Ready (up to 8m)..."
-kubectl wait helmrelease/eso --namespace monsoon3 \
-  --for=condition=Ready --timeout=480s
-ok "external-secrets ready"
-
-echo "Waiting for HelmRelease/rabbitmq to be created by kro..."
-until kubectl get helmrelease rabbitmq -n monsoon3 >/dev/null 2>&1; do
-  echo "  waiting for HelmRelease/rabbitmq..."
-  sleep 10
-done
-echo "Waiting for rabbitmq HelmRelease to be Ready (up to 8m)..."
-kubectl wait helmrelease/rabbitmq --namespace monsoon3 \
-  --for=condition=Ready --timeout=480s
-ok "rabbitmq ready"
-
 # ── Step 6b: Vault init + unseal + populate ────────────────────────────────────
+# Must happen before ESO CRs are applied — ESO needs Vault populated to sync secrets.
 step "Step 6b — Initializing Vault"
 
 kubectl wait pod/"${VAULT_POD}" -n "${VAULT_NS}" \
@@ -396,13 +377,26 @@ kubectl create secret generic vault-token \
   --dry-run=client -o yaml | kubectl apply -f -
 ok "vault-token K8s secret ready"
 
-# ── Step 6d: ESO ClusterSecretStore + ExternalSecrets → K8s secrets ───────────
-step "Step 6d — Applying ESO ClusterSecretStore and ExternalSecrets"
+# ── Step 6d: ESO must be Ready before ExternalSecrets CRD is available ────────
+echo "Waiting for HelmRelease/eso to be created by kro..."
+until kubectl get helmrelease eso -n monsoon3 >/dev/null 2>&1; do
+  echo "  waiting for HelmRelease/eso..."
+  sleep 10
+done
+echo "Waiting for eso HelmRelease to be Ready (up to 8m)..."
+kubectl wait helmrelease/eso --namespace monsoon3 \
+  --for=condition=Ready --timeout=480s
+ok "external-secrets ready"
+
+# ── Step 6e: ESO ClusterSecretStore + ExternalSecrets → K8s secrets ───────────
+# ESO must be running before applying ExternalSecrets (CRD ships with ESO chart).
+# Vault must be populated before ESO can sync secrets.
+step "Step 6e — Applying ESO ClusterSecretStore and ExternalSecrets"
 kubectl apply -f eso/clusterstore.yaml
 kubectl apply -f eso/externalsecrets.yaml
 
-echo "Waiting for ExternalSecrets to sync (creates keystone-helm-values and seeder-values)..."
-for es in keystone-helm-values seeder-values; do
+echo "Waiting for ExternalSecrets to sync (creates keystone-helm-values, seeder-values, rabbitmq-secrets)..."
+for es in keystone-helm-values seeder-values rabbitmq-secrets; do
   echo "  waiting for ExternalSecret/${es} to be Ready..."
   until kubectl get externalsecret "${es}" -n monsoon3 \
       -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' \
@@ -411,6 +405,28 @@ for es in keystone-helm-values seeder-values; do
   done
   ok "ExternalSecret/${es} synced → K8s secret created"
 done
+
+echo "Waiting for HelmRelease/rabbitmq to be created by kro..."
+until kubectl get helmrelease rabbitmq -n monsoon3 >/dev/null 2>&1; do
+  echo "  waiting for HelmRelease/rabbitmq..."
+  sleep 10
+done
+
+# rabbitmq HelmRelease may have already failed (InstallFailed) if the pod started
+# before rabbitmq-secrets existed. Force a retry via suspend+unsuspend.
+RABBITMQ_REASON=$(kubectl get helmrelease rabbitmq -n monsoon3 \
+  -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}' 2>/dev/null || echo "")
+if [[ "${RABBITMQ_REASON}" == "InstallFailed" || "${RABBITMQ_REASON}" == "RetriesExceeded" ]]; then
+  echo "rabbitmq HelmRelease previously failed — retrying now that rabbitmq-secrets exists..."
+  kubectl patch helmrelease rabbitmq -n monsoon3 --type=merge -p '{"spec":{"suspend":true}}'
+  sleep 5
+  kubectl patch helmrelease rabbitmq -n monsoon3 --type=merge -p '{"spec":{"suspend":false}}'
+fi
+
+echo "Waiting for rabbitmq HelmRelease to be Ready (up to 8m)..."
+kubectl wait helmrelease/rabbitmq --namespace monsoon3 \
+  --for=condition=Ready --timeout=480s
+ok "rabbitmq ready"
 
 # ── Step 7: Verify secrets exist (created by ESO above) ──────────────────────
 step "Step 7 — Verifying keystone values secrets"
