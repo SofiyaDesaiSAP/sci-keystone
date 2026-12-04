@@ -86,7 +86,6 @@ spec:
         name: vault-chart-resource
         namespace: monsoon3
       spec:
-        interval: 10m
         componentRef:
           name: "${vaultComponent.metadata.name}"
         resource:
@@ -100,7 +99,7 @@ spec:
     readyWhen:
       - "${vaultOCIRepo.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1
+      apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
       metadata:
         name: vault-oci
@@ -186,7 +185,6 @@ spec:
         name: eso-chart-resource
         namespace: monsoon3
       spec:
-        interval: 10m
         componentRef:
           name: "${esoComponent.metadata.name}"
         resource:
@@ -200,7 +198,7 @@ spec:
     readyWhen:
       - "${esoOCIRepo.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1
+      apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
       metadata:
         name: eso-oci
@@ -275,7 +273,6 @@ spec:
         name: rabbitmq-chart-resource
         namespace: monsoon3
       spec:
-        interval: 10m
         componentRef:
           name: "${rabbitmqComponent.metadata.name}"
         resource:
@@ -289,7 +286,7 @@ spec:
     readyWhen:
       - "${rabbitmqOCIRepo.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1
+      apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
       metadata:
         name: rabbitmq-oci

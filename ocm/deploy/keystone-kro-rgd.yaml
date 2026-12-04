@@ -87,7 +87,6 @@ spec:
         name: keystone-chart-resource
         namespace: monsoon3
       spec:
-        interval: 10m
         componentRef:
           name: "${keystoneComponent.metadata.name}"
         resource:
@@ -101,7 +100,7 @@ spec:
     readyWhen:
       - "${keystoneOCIRepo.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1
+      apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
       metadata:
         name: keystone-oci
@@ -171,7 +170,6 @@ spec:
         name: seeder-chart-resource
         namespace: monsoon3
       spec:
-        interval: 10m
         componentRef:
           name: "${keystoneComponent.metadata.name}"
         resource:
@@ -185,7 +183,7 @@ spec:
     readyWhen:
       - "${seederOCIRepo.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True')}"
     template:
-      apiVersion: source.toolkit.fluxcd.io/v1
+      apiVersion: source.toolkit.fluxcd.io/v1beta2
       kind: OCIRepository
       metadata:
         name: seeder-oci
