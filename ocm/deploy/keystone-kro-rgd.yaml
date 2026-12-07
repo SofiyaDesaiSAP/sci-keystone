@@ -213,6 +213,14 @@ spec:
             dockerHubMirror: "${schema.spec.onSiteRegistry}/ccloud-dockerhub-mirror"
             dockerHubMirrorAlternateRegion: "${schema.spec.onSiteRegistry}/ccloud-dockerhub-mirror"
             ghcrIoMirrorAlternateRegion: "${schema.spec.onSiteRegistry}"
+          mariadb:
+            resources:
+              requests:
+                cpu: "100m"
+                memory: "512Mi"
+              limits:
+                cpu: "1"
+                memory: "1Gi"
           imagePullSecrets:
             - name: "${schema.spec.registrySecretName}"
 
