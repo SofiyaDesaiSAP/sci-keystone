@@ -55,6 +55,8 @@ VAULT_POD="vault-0"
 DB_BACKUP_AUTH_URL="${DB_BACKUP_AUTH_URL:-https://identity-3.eu-nl-1.cloud.sap/v3}"
 DB_BACKUP_REGION="${DB_BACKUP_REGION:-eu-nl-1}"
 DB_BACKUP_CONTAINER="${DB_BACKUP_CONTAINER:-keystone-db-backup}"
+KEYSTONE_REGION="${KEYSTONE_REGION:-test}"
+KEYSTONE_TLD="${KEYSTONE_TLD:-cloud.sap}"
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; BOLD='\033[1m'; RESET='\033[0m'
@@ -519,6 +521,145 @@ echo "Waiting for seeder HelmRelease (up to 10m)..."
 kubectl wait helmrelease/openstack-seeder -n monsoon3 \
   --for=condition=Ready --timeout=600s
 ok "openstack-seeder HelmRelease ready"
+
+# ── Step 9b: Bootstrap keystone (admin user, Default domain, initial roles) ───
+# keystone-manage db_sync only creates tables. Bootstrap creates the initial
+# admin user, Default domain, admin/service projects, and default roles.
+# Without this, the seeder gets HTTP 401 (no admin user to authenticate as).
+#
+# keystone-manage bootstrap creates roles (admin, member, reader, service,
+# manager) with options.immutable=true. The seeder tries to update their
+# descriptions and gets HTTP 403. We must unset the immutable flag first.
+step "Step 9b — Running keystone-manage bootstrap and clearing immutable roles"
+
+echo "Waiting for keystone-api pod to be fully Ready (2/2)..."
+KS_POD=""
+until KS_POD=$(kubectl get pods -n monsoon3 --no-headers \
+      | awk '/keystone-api.*Running/{split($2,r,"/"); if(r[1]==r[2]) print $1}' \
+      | head -1) && [[ -n "${KS_POD}" ]]; do
+  echo "  waiting for keystone-api pod 2/2 Ready..."
+  sleep 5
+done
+echo "  keystone-api pod: ${KS_POD}"
+
+ADMIN_PASS=$(kubectl get secret seeder-values -n monsoon3 \
+  -o jsonpath='{.data.values\.yaml}' | base64 -d \
+  | awk '/password:/{print $2}' | tr -d '"')
+
+# Check if bootstrap already ran by trying to authenticate as admin.
+echo "Checking if bootstrap already ran..."
+BOOTSTRAP_HTTP=$(kubectl exec -n monsoon3 "${KS_POD}" -c keystone-api -- \
+  curl -s -o /dev/null -w "%{http_code}" \
+    -X POST http://localhost:5000/v3/auth/tokens \
+    -H 'Content-Type: application/json' \
+    -d "{\"auth\":{\"identity\":{\"methods\":[\"password\"],\"password\":{\"user\":{\"name\":\"admin\",\"domain\":{\"name\":\"Default\"},\"password\":\"${ADMIN_PASS}\"}}}}}" \
+  2>/dev/null || echo "000")
+
+if [[ "${BOOTSTRAP_HTTP}" == "201" ]]; then
+  ok "Bootstrap already done (admin can authenticate)"
+else
+  echo "  Token request returned HTTP ${BOOTSTRAP_HTTP} — running bootstrap..."
+  kubectl exec -n monsoon3 "${KS_POD}" -c keystone-api -- \
+    keystone-manage \
+      --config-file=/etc/keystone/keystone.conf \
+      --config-file=/etc/keystone/keystone.conf.d/secrets.conf \
+      bootstrap \
+      --bootstrap-password "${ADMIN_PASS}" \
+      --bootstrap-admin-url    "http://keystone.monsoon3.svc.cluster.local:5000/v3" \
+      --bootstrap-internal-url "http://keystone.monsoon3.svc.cluster.local:5000/v3" \
+      --bootstrap-public-url   "http://identity-3.${KEYSTONE_REGION}.${KEYSTONE_TLD}:5000/v3" \
+      --bootstrap-region-id    "${KEYSTONE_REGION}"
+  ok "keystone bootstrap complete"
+fi
+
+# Unset immutable flag on all bootstrap-created roles so the seeder can update
+# their descriptions. The flag is options.immutable=true on admin, member,
+# reader, service, manager. PATCH to false is idempotent (safe to repeat).
+echo "Clearing immutable flag on bootstrap-created roles..."
+SYS_TOKEN=$(kubectl exec -n monsoon3 "${KS_POD}" -c keystone-api -- \
+  curl -si -X POST http://localhost:5000/v3/auth/tokens \
+    -H 'Content-Type: application/json' \
+    -d "{\"auth\":{\"identity\":{\"methods\":[\"password\"],\"password\":{\"user\":{\"name\":\"admin\",\"domain\":{\"name\":\"Default\"},\"password\":\"${ADMIN_PASS}\"}}},\"scope\":{\"system\":{\"all\":true}}}}" \
+  2>/dev/null | grep -i "x-subject-token" | tr -d '\r' | awk '{print $2}')
+
+[[ -n "${SYS_TOKEN}" ]] || die "Failed to obtain system-scoped admin token for immutable role fix"
+
+kubectl exec -n monsoon3 "${KS_POD}" -c keystone-api -- bash -s <<ROLESCRIPT
+set -euo pipefail
+TOKEN="${SYS_TOKEN}"
+ROLES=\$(curl -sf -H "X-Auth-Token: \$TOKEN" http://localhost:5000/v3/roles 2>/dev/null)
+for ROLE_ID in \$(echo "\$ROLES" | python3 -c "
+import sys,json
+roles=json.load(sys.stdin)
+for r in roles.get('roles',[]):
+    if r.get('options',{}).get('immutable'):
+        print(r['id'])
+"); do
+  NAME=\$(echo "\$ROLES" | python3 -c "
+import sys,json
+r=json.load(sys.stdin)
+print(next((x['name'] for x in r.get('roles',[]) if x['id']=='\$ROLE_ID'),'?'))
+")
+  curl -sf -X PATCH "http://localhost:5000/v3/roles/\$ROLE_ID" \
+    -H "X-Auth-Token: \$TOKEN" \
+    -H 'Content-Type: application/json' \
+    -d '{"role":{"options":{"immutable":false}}}' >/dev/null 2>&1
+  echo "  Cleared immutable on role: \$NAME (\$ROLE_ID)"
+done
+ROLESCRIPT
+
+ok "Immutable roles cleared"
+
+# Touch the OpenstackSeed to trigger an immediate seeder reconciliation now that
+# bootstrap has run and roles are mutable. Without this the controller retries on
+# exponential backoff (minutes).
+echo "Triggering seeder reconciliation..."
+kubectl annotate openstackseed keystone-seed -n monsoon3 \
+  "last-bootstrap=$(date -u +%Y-%m-%dT%H:%M:%SZ)" --overwrite 2>/dev/null || true
+
+# Wait for the seeder to successfully seed
+echo "Waiting for OpenstackSeed to be seeded successfully (up to 5m)..."
+SEED_TIMEOUT=300
+SEED_ELAPSED=0
+until kubectl get events -n monsoon3 \
+    --field-selector reason=Synced,involvedObject.name=keystone-seed \
+    --no-headers 2>/dev/null | grep -q "seeded successfully"; do
+  sleep 10
+  SEED_ELAPSED=$((SEED_ELAPSED + 10))
+  if [[ "${SEED_ELAPSED}" -ge "${SEED_TIMEOUT}" ]]; then
+    echo "Seeder logs:"
+    kubectl logs -n monsoon3 deployment/openstack-seeder 2>/dev/null | tail -20
+    die "OpenstackSeed timed out after ${SEED_TIMEOUT}s — check seeder logs above"
+  fi
+  echo "  waiting for seeder... (${SEED_ELAPSED}s)"
+done
+ok "OpenstackSeed seeded successfully"
+
+# ── Step 9c: Update cloudAdminProjectId with the real admin project UUID ───────
+# The KeystoneStack instance was deployed with cloudAdminProjectId: "default"
+# (a placeholder). Now that bootstrap and the seeder have run, we can look up the
+# real admin project UUID and patch the live instance. Keystone policy rules use
+# this ID to identify cloud administrators.
+step "Step 9c — Updating cloudAdminProjectId with real admin project UUID"
+
+ADMIN_PROJECT_ID=$(kubectl exec -n monsoon3 "${KS_POD}" -c keystone-api -- \
+  bash -c "
+    TOKEN=\$(curl -si -X POST http://localhost:5000/v3/auth/tokens \
+      -H 'Content-Type: application/json' \
+      -d '{\"auth\":{\"identity\":{\"methods\":[\"password\"],\"password\":{\"user\":{\"name\":\"admin\",\"domain\":{\"name\":\"Default\"},\"password\":\"${ADMIN_PASS}\"}}}}}' 2>/dev/null \
+      | grep -i 'x-subject-token' | tr -d '\r' | awk '{print \$2}')
+    curl -sf -H \"X-Auth-Token: \$TOKEN\" \
+      'http://localhost:5000/v3/projects?name=admin' 2>/dev/null \
+      | python3 -c 'import sys,json; r=json.load(sys.stdin); print(r[\"projects\"][0][\"id\"])' 2>/dev/null
+  " 2>/dev/null || echo "")
+
+if [[ -n "${ADMIN_PROJECT_ID}" ]]; then
+  kubectl patch keystonestack keystone -n monsoon3 --type=merge \
+    -p "{\"spec\":{\"cloudAdminProjectId\":\"${ADMIN_PROJECT_ID}\"}}"
+  ok "cloudAdminProjectId updated to ${ADMIN_PROJECT_ID}"
+else
+  echo "  Warning: could not resolve admin project UUID — cloudAdminProjectId remains 'default'"
+fi
 
 # ── Verify ────────────────────────────────────────────────────────────────────
 step "Verify"

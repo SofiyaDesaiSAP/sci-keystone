@@ -10,7 +10,9 @@ spec:
   keystoneChartVersion: "0.13.3"
   seederChartVersion: "0.1.0"
   keystoneImageTag: "epoxy-20260721161808"
-  # Placeholder for initial bootstrap; update after seeder creates the cloud_admin project.
+  # cloudAdminProjectId: deploy-cluster.sh patches this to the real admin project UUID
+  # after bootstrap and seeder succeed (Step 9c). Keep "default" here as the initial
+  # placeholder — the script overwrites it on the live cluster without editing this file.
   cloudAdminProjectId: "default"
   valuesSecretName: keystone-helm-values
   seederValuesSecretName: seeder-values
