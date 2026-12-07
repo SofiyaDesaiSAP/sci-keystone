@@ -62,8 +62,10 @@ step() { echo -e "\n${BOLD}── $*${RESET}"; }
 ok()   { echo -e "${GREEN}✓ $*${RESET}"; }
 die()  { echo -e "${RED}✗ $*${RESET}" >&2; exit 1; }
 
-# Fernet-compatible key: 32 random bytes as URL-safe base64 (no padding)
-_fernet_key() { openssl rand 32 | base64 | tr '+/' '-_' | tr -d '=\n'; }
+# Fernet/credential key: 32 random bytes as URL-safe base64 WITH padding.
+# Python cryptography Fernet requires the trailing '=' (32 bytes → 44-char base64 with 1 '=').
+# Stripping '=' produces a 43-char string that base64.urlsafe_b64decode() rejects.
+_fernet_key() { openssl rand 32 | base64 | tr '+/' '-_' | tr -d '\n'; }
 
 # Run a vault command inside the vault pod using the root token
 _vault() { kubectl exec "${VAULT_POD}" -n "${VAULT_NS}" -- env VAULT_TOKEN="${ROOT_TOKEN}" vault "$@"; }
@@ -431,6 +433,25 @@ kubectl get secret seeder-values -n monsoon3 -o name \
   || die "seeder-values secret missing — check ESO logs"
 ok "keystone-helm-values and seeder-values secrets present"
 
+# ── Step 7b: Pre-create MariaDB PVC ──────────────────────────────────────────
+# The SAP MariaDB subchart uses autoprovision: false and expects a pre-existing PVC.
+# Helm cannot create the PVC itself because it must exist before the mariadb Pod starts.
+step "Step 7b — Pre-creating MariaDB PVC (db-keystone-pvclaim)"
+kubectl apply -f - <<'PVEOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: db-keystone-pvclaim
+  namespace: monsoon3
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: default
+PVEOF
+ok "db-keystone-pvclaim PVC ready"
+
 # ── Step 8: Deploy KeystoneStack ─────────────────────────────────────────────
 step "Step 8 — Deploying KeystoneStack"
 
@@ -466,6 +487,15 @@ if ! kubectl wait helmrelease/keystone -n monsoon3 \
     -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}' 2>/dev/null || echo "")
   echo "HelmRelease not ready (reason: ${HR_REASON}) — checking if retry is needed..."
   if [[ "${HR_REASON}" == "InstallFailed" || "${HR_REASON}" == "UpgradeFailed" ]]; then
+    # Helm hook Jobs have an immutable spec.template. If the keystone-etc configmap
+    # hash changed (e.g. after a values fix), Helm tries to PATCH the existing job
+    # and Kubernetes rejects it. Deleting the job before retry lets Helm CREATE it
+    # fresh instead of patching — the before-hook-creation policy cannot help here
+    # because the patch happens before hooks execute.
+    echo "Deleting stale Helm hook jobs before retry (immutable spec.template workaround)..."
+    kubectl get jobs -n monsoon3 --no-headers 2>/dev/null \
+      | awk '/^keystone-job-/{print $1}' \
+      | xargs -r kubectl delete job -n monsoon3 --ignore-not-found
     echo "Forcing HelmRelease retry via suspend+unsuspend..."
     kubectl patch helmrelease keystone -n monsoon3 --type=merge -p '{"spec":{"suspend":true}}'
     sleep 5

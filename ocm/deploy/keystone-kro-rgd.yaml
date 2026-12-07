@@ -31,6 +31,10 @@ spec:
       # Semver versions used as lower bounds for OCM Component resolution.
       keystoneChartVersion: "string"
       seederChartVersion: "string"
+      keystoneImageTag: "string"
+      # cloudAdminProjectId: ID of the cloud_admin project used in keystone policy rules.
+      # For initial bootstrap use "default"; update after seeder creates the real project.
+      cloudAdminProjectId: "string"
       valuesSecretName: "string"
       seederValuesSecretName: "string"
       suspend: "boolean"
@@ -145,8 +149,61 @@ spec:
           - kind: Secret
             name: "${schema.spec.valuesSecretName}"
             valuesKey: values.yaml
+        # The keystone chart's secret-fernet.yaml template renders fernet key indices as
+        # unquoted integers ({{ $key }}: ...), producing YAML like `0: <base64>`. Flux's
+        # JSON post-renderer (yaml.v2 → json.Marshal) cannot handle map[interface{}]interface{}.
+        # This kustomize postRenderer runs BEFORE the JSON step and uses kyaml (integer-key-safe)
+        # to clear keystone-fernet.data to {}, avoiding the marshal error.
+        # The real fernet keys are injected by the ESO ExternalSecret keystone-fernet (Merge).
+        postRenderers:
+          - kustomize:
+              patches:
+                - target:
+                    version: v1
+                    kind: Secret
+                    name: keystone-fernet
+                  patch: |
+                    apiVersion: v1
+                    kind: Secret
+                    metadata:
+                      name: keystone-fernet
+                    data:
+                      $patch: replace
         values:
+          api:
+            imageTag: "${schema.spec.keystoneImageTag}"
+            cloudAdminProjectId: "${schema.spec.cloudAdminProjectId}"
+            replicas: 1
+            resources:
+              requests:
+                cpu: "250m"
+                memory: "512Mi"
+              limits:
+                memory: "1536Mi"
+            pdb:
+              minAvailable: 0
+          sentry:
+            enabled: false
+          cron:
+            imageTag: "${schema.spec.keystoneImageTag}"
+            resources:
+              requests:
+                cpu: "100m"
+                memory: "128Mi"
+              limits:
+                cpu: "200m"
+                memory: "256Mi"
+          memcached:
+            host: "keystone-memcached.monsoon3.svc.cluster.local"
+            resources:
+              requests:
+                cpu: "50m"
+                memory: "64Mi"
+              limits:
+                cpu: "100m"
+                memory: "128Mi"
           global:
+            clusterDomain: cluster.local
             database: mariadb
             linkerd_requested: false
             region: test

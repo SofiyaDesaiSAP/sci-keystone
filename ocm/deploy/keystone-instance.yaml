@@ -9,6 +9,9 @@ spec:
   registrySecretName: keystone-ocm-registry-creds
   keystoneChartVersion: "0.13.3"
   seederChartVersion: "0.1.0"
+  keystoneImageTag: "epoxy-20260721161808"
+  # Placeholder for initial bootstrap; update after seeder creates the cloud_admin project.
+  cloudAdminProjectId: "default"
   valuesSecretName: keystone-helm-values
   seederValuesSecretName: seeder-values
   # suspend: false → Flux upgrades automatically when a new chart version is transferred to the on-site registry.
