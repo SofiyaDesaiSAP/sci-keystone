@@ -25,9 +25,7 @@ testbin/*
 !vendor/**/zz_generated.*
 
 # OCM build artifacts
-ocm-greenhouse 
 kubeconfig-for-shoot.yaml
-demo-script.md
 
 # editor and IDE paraphernalia
 .idea

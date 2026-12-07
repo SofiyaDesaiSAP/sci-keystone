@@ -5,20 +5,25 @@ VAULT_NAMESPACE     ?= vault
 ESO_NAMESPACE       ?= external-secrets
 FLUX_SYSTEM_NS      ?= flux-system
 
-# Keppel (SAP internal OCI registry) — anonymous read access enabled
-KEPPEL_REGISTRY     ?= keppel.eu-nl-1.cloud.sap
+# On-site Keppel registries — set before running make deploy or deploy-cluster.sh.
+# Both can point to the same Keppel path.
+ON_SITE_KEYSTONE_REGISTRY ?= keppel.eu-nl-1.cloud.sap/cloud-infrastructure-release-management
+ON_SITE_INFRA_REGISTRY    ?= keppel.eu-nl-1.cloud.sap/cloud-infrastructure-release-management
 
-# GHCR (GitHub Container Registry) — for pushing packaged SAP charts
-GHCR_REGISTRY       ?= ghcr.io/sofiyadesaisap
+# Keppel credentials — optional (anonymous pull works in most SAP environments).
+# Set KEPPEL_USER and KEPPEL_TOKEN to authenticate.
+KEPPEL_REGISTRY     ?= keppel.eu-nl-1.cloud.sap
+KEPPEL_USER         ?=
+KEPPEL_TOKEN        ?=
+
+# GHCR / CI — used by GitHub Actions CI/CD to build and push OCM bundles.
+# Not needed for cluster deployment; used only for `make build-keystone` / `make push-*`.
 GITHUB_USER         ?= sofiyadesaisap
 # GITHUB_TOKEN env var must be set when pushing to ghcr.io
 
-# OCM (Open Component Model)
-# Packages appear under keystone-ctf/ prefix in GitHub packages (mirrors greenhouse/ pattern)
-OCM_REGISTRY        ?= ghcr.io/sofiyadesaisap/keystone-ctf
-OCM_COMPONENT       ?= ocm.software/sap/keystone
-OCM_PLATFORM_COMPONENT ?= ocm.software/sap/keystone-platform
-OCM_CTF             ?= keystone-ctf         # local CTF directory (gitignored, inside sci-keystone-deployment/)
+# OCM component names (read-only references — do not change unless upgrading OCM structure)
+OCM_COMPONENT       ?= ocm.software/sap/keystone/core
+OCM_INFRA_COMPONENT ?= ocm.software/sap/keystone/infra
 SIGNING_NAME        ?= keystone-sig
 SIGNING_KEY         ?= ocm/keystone-signing-key.pem
 SIGNING_PUBKEY      ?= ocm/keystone-signing-key-pub.pem
@@ -32,15 +37,14 @@ RUNNER_NAME         ?= sci-keystone-runner
 # Vault
 VAULT_ADDR          ?= http://127.0.0.1:8200
 VAULT_INIT_FILE     ?= vault/vault-init.json        # DO NOT commit this file — add to .gitignore
-VAULT_KV_PATH       ?= sci/keystone
 
-# Chart versions — bump when upgrading, then re-run make chart-prepare + ocm-fresh-push
+# Chart versions — bump when upgrading, then re-run make build-keystone / build-prerequisites + CI push
 KEYSTONE_VERSION    ?= 0.13.3
 SEEDER_VERSION      ?= 0.1.0
 VAULT_VERSION       ?= 0.28.1
 ESO_VERSION         ?= 0.10.7
 RABBITMQ_VERSION    ?= 1.2.0
-PLATFORM_VERSION    ?= 1.0.0
+INFRA_VERSION       ?= 1.2.1
 
 # Image tags — currently deployed versions; bump when upgrading images, then re-run ocm-fresh-push.
 # These are declared as ociArtifact OCM resources so `ocm transfer --copy-resources`
@@ -75,28 +79,39 @@ KC := KUBECONFIG=$(SHOOT_KUBECONFIG)
 .PHONY: help
 help:
 	@echo ""
-	@echo "SAP SCI Keystone deployment — OCM + Flux (replaces Concourse)"
+	@echo "SAP SCI Keystone deployment — OCM + kro + Flux (replaces Concourse)"
+	@echo ""
+	@echo "── Primary deploy path (automated, air-gapped) ───────────────────"
+	@echo "  make deploy                    Run deploy-cluster.sh (fully automated one-shot)"
+	@echo "                                 Requires: KUBECONFIG, ON_SITE_KEYSTONE_REGISTRY,"
+	@echo "                                           ON_SITE_INFRA_REGISTRY, DB_BACKUP_CREDENTIAL_ID,"
+	@echo "                                           DB_BACKUP_CREDENTIAL_SECRET"
 	@echo ""
 	@echo "── CI/CD (GitHub Actions runner — once per CI cluster) ───────────"
 	@echo "  make arc-runner-install        Install ARC controller + sci-keystone-runner scale set"
 	@echo "  make arc-runner-status         Show ARC controller + runner pod status"
 	@echo ""
-	@echo "── Cluster Setup ─────────────────────────────────────────────────"
+	@echo "── Cluster Setup (called by deploy-cluster.sh; use for manual recovery) ─"
 	@echo "  make setup                     Create namespaces + label nodes"
-	@echo "  make bootstrap                 Full bootstrap: setup + cert-manager + OCM controller + Flux + kro"
-	@echo "  make cert-manager-install      Install cert-manager v1.17.2"
-	@echo "  make ocm-controller-install    Install OCM controller v0.33.0 (tlsCert.generateTlsCert=true)"
+	@echo "  make cert-manager-install      Install cert-manager (from Keppel via Helm)"
+	@echo "  make ocm-controller-install    Install OCM controller (from Keppel via Helm)"
 	@echo "  make flux-install              Install Flux (helm-controller)"
-	@echo "  make kro-install               Install kro v0.9.4 (ResourceGraphDefinition controller)"
-	@echo "  make kro-rgd-apply             Apply KeystonePlatform ResourceGraphDefinition"
-	@echo "  make bootstrap-status          Show cert-manager / OCM / Flux pod status"
+	@echo "  make kro-install               Install kro v0.9.4"
+	@echo "  make kro-rgd-apply             Apply kro ResourceGraphDefinitions (KeystoneStack + InfraStack)"
 	@echo "  make create-namespaces         Create monsoon3, vault, external-secrets namespaces"
 	@echo "  make label-nodes               Add openstack-control-plane=enabled to all nodes"
+	@echo "  make crds-apply                Apply stub CRDs (OpenstackSeed, SentryProject, PrometheusRule)"
 	@echo ""
-	@echo "── Keppel (SAP internal registry) ───────────────────────────────"
+	@echo "── kro instances (manual deploy; deploy-cluster.sh does this automatically) ─"
+	@echo "  make deploy-apply              Apply kro RGDs (KeystoneStack + InfraStack CRDs)"
+	@echo "  make deploy-instance-infra     Apply InfraStack CR (Vault + ESO + RabbitMQ)"
+	@echo "  make deploy-instance-keystone  Apply KeystoneStack CR (Keystone + Seeder)"
+	@echo "  make deploy-full               deploy-apply + both instances"
+	@echo ""
+	@echo "── Keppel ────────────────────────────────────────────────────────"
 	@echo "  make keppel-login              Login to keppel.eu-nl-1.cloud.sap"
 	@echo "  make keppel-test               Test Keppel access (pull chart manifest)"
-	@echo "  make keppel-secret             Create keppel-creds secret on cluster"
+	@echo "  make keppel-secret             Create keystone-ocm-registry-creds on cluster"
 	@echo ""
 	@echo "── Vault (imperative ops — required after Vault HelmRelease is Ready) ─"
 	@echo "  make vault-init                Initialize Vault (saves keys to vault-init.json)"
@@ -106,7 +121,6 @@ help:
 	@echo "  make vault-token-secret        Create vault-token K8s Secret for ESO auth"
 	@echo "  make vault-status              Check Vault seal status + list secrets"
 	@echo "  make vault-port-forward        Port-forward Vault UI to localhost:8200"
-	@echo "  make vault-enable-k8s-auth     Enable Kubernetes auth method in Vault (optional)"
 	@echo ""
 	@echo "── External Secrets Operator (config — after ESO HelmRelease is Ready) ─"
 	@echo "  make eso-apply-clusterstore    Apply ClusterSecretStore (Vault backend)"
@@ -118,24 +132,14 @@ help:
 	@echo "  make rabbitmq-status           Check RabbitMQ status"
 	@echo "  make rabbitmq-port-forward     Port-forward RabbitMQ UI to localhost:15672"
 	@echo ""
-	@echo "── Chart preparation (one-time per version) ─────────────────────"
-	@echo "  make chart-prepare             Pull/package all charts, push to ghcr.io"
-	@echo "  make chart-prepare-vault       Pull hashicorp/vault chart, push to ghcr.io"
-	@echo "  make chart-prepare-eso         Pull external-secrets chart, push to ghcr.io"
-	@echo "  make chart-prepare-rabbitmq    Package rabbitmq/chart/, push to ghcr.io"
-	@echo "  make chart-prepare-keystone    Pull + patch + push keystone chart only"
-	@echo "  make chart-prepare-seeder      Pull + patch + push openstack-seeder chart only"
-	@echo ""
-	@echo "── OCM (primary deploy path — manages vault/eso/rabbitmq/keystone) ─────"
-	@echo "  make ocm-build                 Build multi-component OCM CTF"
-	@echo "  make ocm-sign                  Sign umbrella (keystone-platform) + sub-components"
-	@echo "  make ocm-push                  Transfer signed CTF to OCM_REGISTRY (ghcr.io)"
-	@echo "  make ocm-fresh-push            build + sign + push in one step"
-	@echo "  make ocm-signing-secret        Create keystone-signing-pubkey K8s Secret"
-	@echo "  make ocm-tls-cert-secret       Copy ocm-registry-tls-certs ocm-system → NAMESPACE"
-	@echo "  make ocm-deploy                Apply all ComponentVersion / Resource / FluxDeployer CRs"
-	@echo "  make ocm-status                Show all OCM + Flux component status"
-	@echo "  make ocm-fresh-install         Clear Helm history + re-apply OCM manifests (recovery)"
+	@echo "── OCM bundle build (CI: GitHub Actions; local: for development) ─"
+	@echo "  make chart-prepare             Pull/package/push all charts to GHCR for OCM bundling"
+	@echo "  make build-keystone            Build keystone OCM bundle (keystone + seeder)"
+	@echo "  make push-keystone             Push keystone bundle to GHCR"
+	@echo "  make build-prerequisites       Build infra OCM bundle (vault + eso + rabbitmq)"
+	@echo "  make push-prerequisites        Push infra bundle to GHCR"
+	@echo "  make verify-keystone           Verify keystone component versions in registry"
+	@echo "  make verify-prerequisites      Verify infra component versions in registry"
 	@echo ""
 	@echo "── Flux (status + recovery) ──────────────────────────────────────"
 	@echo "  make flux-status               Show HelmRelease + OCIRepository status"
@@ -143,42 +147,54 @@ help:
 	@echo "  make flux-reconcile            Force reconcile keystone HelmRelease"
 	@echo "  make flux-restart-controller   Restart frozen helm-controller"
 	@echo ""
-	@echo "── Stub CRDs (required before helm deploys) ─────────────────────"
-	@echo "  make crds-apply                Apply stub CRDs (OpenstackSeed, SentryProject, PrometheusRule)"
-	@echo ""
 	@echo "── CoreDNS (SAP DNS workaround, one-time per cluster) ───────────"
 	@echo "  make coredns-rewrite           Patch coredns-custom + restart CoreDNS"
 	@echo "  make coredns-verify            Verify SAP DNS rewrite resolves via TCP probe"
 	@echo ""
 	@echo "── openstack-seeder ──────────────────────────────────────────────"
-	@echo "  make seeder-helm-deploy        helm upgrade --install openstack-seeder (bypasses Flux)"
 	@echo "  make seeder-status             Check seeder pod + CRD status"
 	@echo "  make seeder-logs               Show seeder pod logs"
 	@echo "  make seeder-restart            Restart seeder pod (triggers retry)"
 	@echo ""
-	@echo "── Domain seeding ────────────────────────────────────────────────"
-	@echo "  make seed-domains              Apply OpenstackSeed CRs for domain seeds"
-	@echo "  make seed-status               List all OpenstackSeed objects"
-	@echo ""
 	@echo "── Keystone verification ─────────────────────────────────────────"
 	@echo "  make keystone-port-forward     Port-forward keystone-api to localhost:5000"
-	@echo "  make get-cloudadmin-project-id Get cloud_admin project ID from Keystone"
 	@echo "  make keystone-verify           Issue admin token + list domains/catalog"
 	@echo ""
 	@echo "── Troubleshooting ───────────────────────────────────────────────"
-	@echo "  make ocm-fresh-install         Clear Helm history + re-apply OCM manifests"
-	@echo "  make flux-restart-controller   Restart frozen helm-controller goroutine"
-	@echo "  make fix-immutable-roles       Unset immutable on bootstrap roles (once, before seeder)"
+	@echo "  make fix-immutable-roles       Manually clear immutable bootstrap roles (automated"
+	@echo "                                 by deploy-cluster.sh Step 9b; use for recovery only)"
+	@echo "  make flux-restart-controller   Restart frozen helm-controller"
+	@echo "  make ocm-fresh-install         Clear Helm history + re-apply kro instances"
 	@echo ""
 	@echo "── Status ────────────────────────────────────────────────────────"
-	@echo "  make status                    Show all component status (OCM + Flux + pods)"
+	@echo "  make status                    Show all component status (kro + Flux + pods)"
+	@echo "  make ocm-status-new            Show OCM Repository/Component/Resource + kro + Flux"
 	@echo "  make logs-keystone             Logs from keystone-api pods"
 	@echo "  make logs-seeder               Logs from openstack-seeder pod"
 	@echo ""
 	@echo "── Cleanup ───────────────────────────────────────────────────────"
-	@echo "  make uninstall-keystone        Remove Keystone OCM + Flux resources"
+	@echo "  make uninstall-keystone        Remove KeystoneStack instance + Flux resources"
 	@echo "  make uninstall-all             Remove all resources + namespaces"
 	@echo ""
+
+# ─── Primary Deploy ───────────────────────────────────────────────────────────
+# Runs deploy-cluster.sh — the single automated, idempotent, air-gapped deploy
+# script. Required env vars must be exported before running.
+
+.PHONY: deploy
+deploy:
+	@test -n "$(KUBECONFIG)" || (echo "Error: KUBECONFIG not set"; exit 1)
+	@test -n "$(ON_SITE_KEYSTONE_REGISTRY)" || (echo "Error: ON_SITE_KEYSTONE_REGISTRY not set"; exit 1)
+	@test -n "$(ON_SITE_INFRA_REGISTRY)" || (echo "Error: ON_SITE_INFRA_REGISTRY not set"; exit 1)
+	@test -n "$(DB_BACKUP_CREDENTIAL_ID)" || (echo "Error: DB_BACKUP_CREDENTIAL_ID not set"; exit 1)
+	@test -n "$(DB_BACKUP_CREDENTIAL_SECRET)" || (echo "Error: DB_BACKUP_CREDENTIAL_SECRET not set"; exit 1)
+	ON_SITE_KEYSTONE_REGISTRY=$(ON_SITE_KEYSTONE_REGISTRY) \
+	ON_SITE_INFRA_REGISTRY=$(ON_SITE_INFRA_REGISTRY) \
+	DB_BACKUP_CREDENTIAL_ID=$(DB_BACKUP_CREDENTIAL_ID) \
+	DB_BACKUP_CREDENTIAL_SECRET=$(DB_BACKUP_CREDENTIAL_SECRET) \
+	KEPPEL_USER=$(KEPPEL_USER) \
+	KEPPEL_TOKEN=$(KEPPEL_TOKEN) \
+	./ocm/deploy-cluster.sh
 
 # ─── Cluster Setup ────────────────────────────────────────────────────────────
 
@@ -214,9 +230,9 @@ kro-install:
 
 .PHONY: kro-rgd-apply
 kro-rgd-apply:
-	@echo "Applying KeystonePlatform ResourceGraphDefinition..."
-	$(KC) kubectl apply -f kro/keystone-platform-rgd.yaml
-	@echo "RGD applied. Verify with: kubectl get resourcegraphdefinitions"
+	@echo "Applying KeystoneStack + InfraStack ResourceGraphDefinitions..."
+	$(KC) kubectl apply -k ocm/deploy/
+	@echo "RGDs applied. Verify with: kubectl get resourcegraphdefinitions"
 
 
 .PHONY: cert-manager-install
@@ -325,25 +341,23 @@ keppel-test:
 
 .PHONY: keppel-secret
 keppel-secret:
-	@echo "Creating keppel-creds pull secret in $(NAMESPACE)..."
-	$(KC) kubectl create secret docker-registry keppel-creds \
-		--docker-server=$(KEPPEL_REGISTRY) \
-		--docker-username=$(KEPPEL_USER) \
-		--docker-password=$(KEPPEL_TOKEN) \
-		--namespace $(NAMESPACE) \
-		--dry-run=client -o yaml | $(KC) kubectl apply -f -
-	@echo "Creating keppel-creds pull secret in default namespace (for OCM controller)..."
-	$(KC) kubectl create secret docker-registry keppel-creds \
-		--docker-server=$(KEPPEL_REGISTRY) \
-		--docker-username=$(KEPPEL_USER) \
-		--docker-password=$(KEPPEL_TOKEN) \
-		--namespace default \
-		--dry-run=client -o yaml | $(KC) kubectl apply -f -
+	@test -n "$(KEPPEL_USER)" || (echo "Error: KEPPEL_USER not set"; exit 1)
+	@test -n "$(KEPPEL_TOKEN)" || (echo "Error: KEPPEL_TOKEN not set"; exit 1)
+	@echo "Creating keystone-ocm-registry-creds pull secret in monsoon3, vault, external-secrets..."
+	@for ns in $(NAMESPACE) $(VAULT_NAMESPACE) $(ESO_NAMESPACE); do \
+	  $(KC) kubectl create secret docker-registry keystone-ocm-registry-creds \
+	    --docker-server=$(KEPPEL_REGISTRY) \
+	    --docker-username=$(KEPPEL_USER) \
+	    --docker-password=$(KEPPEL_TOKEN) \
+	    --namespace $$ns \
+	    --dry-run=client -o yaml | $(KC) kubectl apply -f -; \
+	done
 
 # ─── Vault ────────────────────────────────────────────────────────────────────
-# Vault is deployed by OCM via FluxDeployer (ocm/infra-ocm-deploy.yaml).
+# Vault is deployed by the InfraStack kro instance (ocm/deploy/infra-instance.yaml).
 # The targets below are the imperative operations that cannot be declarative:
 # init, unseal, and secret population must be run after the Vault HelmRelease is Ready.
+# deploy-cluster.sh (Steps 6b-6c) handles all of this automatically.
 
 .PHONY: vault-init
 vault-init:
@@ -508,8 +522,9 @@ vault-enable-k8s-auth:
 	@echo "Kubernetes auth enabled and configured for ESO."
 
 # ─── External Secrets Operator ────────────────────────────────────────────────
-# ESO is deployed by OCM via FluxDeployer (ocm/infra-ocm-deploy.yaml).
+# ESO is deployed by the InfraStack kro instance (ocm/deploy/infra-instance.yaml).
 # These targets configure ESO after its HelmRelease is Ready.
+# deploy-cluster.sh (Steps 6d-6e) handles all of this automatically.
 
 .PHONY: eso-apply-clusterstore
 eso-apply-clusterstore:
@@ -548,9 +563,8 @@ eso-refresh:
 			force-sync="$$(date -u +%Y-%m-%dT%H:%M:%SZ)" --overwrite 2>/dev/null || true; \
 	done
 
-# ─── RabbitMQ (OCM-managed) ───────────────────────────────────────────────────
-# RabbitMQ is deployed by OCM via FluxDeployer (ocm/infra-ocm-deploy.yaml).
-# The chart wraps rabbitmq/chart/ (minimal Helm chart around the existing Deployment+Service).
+# ─── RabbitMQ (InfraStack-managed) ───────────────────────────────────────────
+# RabbitMQ is deployed by the InfraStack kro instance (ocm/deploy/infra-instance.yaml).
 # Pods require rabbitmq-secrets K8s Secret; Flux self-heals once ESO creates it.
 
 .PHONY: rabbitmq-status
@@ -708,130 +722,34 @@ patch-registry-sa:
 	  done; \
 	done
 	@echo "Done."
-# Full workflow:
-#   ocm-build → ocm-sign → ocm-push → ocm-deploy
-#   (or one-shot: ocm-fresh-push + ocm-deploy)
-#
-# Prerequisites (one-time per cluster):
-#   make ocm-signing-secret    — create public key secret in NAMESPACE
-#   make ocm-tls-cert-secret   — copy TLS cert from ocm-system to NAMESPACE
 
-# ocm-build: assemble the multi-component OCM CTF from component-constructor.yaml.
-# Charts must already exist in charts/ (run make chart-prepare first).
-.PHONY: ocm-build
-ocm-build:
-	rm -rf $(OCM_CTF)
-	KEYSTONE_VERSION=$(KEYSTONE_VERSION) SEEDER_VERSION=$(SEEDER_VERSION) \
-	  VAULT_VERSION=$(VAULT_VERSION) ESO_VERSION=$(ESO_VERSION) \
-	  RABBITMQ_VERSION=$(RABBITMQ_VERSION) PLATFORM_VERSION=$(PLATFORM_VERSION) \
-	  GITHUB_USER=$(GITHUB_USER) \
-	  KEYSTONE_IMAGE_TAG=$(KEYSTONE_IMAGE_TAG) \
-	  KEYSTONE_METRICS_IMAGE_TAG=$(KEYSTONE_METRICS_IMAGE_TAG) \
-	  PROXYSQL_IMAGE_TAG=$(PROXYSQL_IMAGE_TAG) \
-	  MARIADB_IMAGE_TAG=$(MARIADB_IMAGE_TAG) \
-	  MARIADB_POD_READINESS_TAG=$(MARIADB_POD_READINESS_TAG) \
-	  MARIADB_ALPINE_TAG=$(MARIADB_ALPINE_TAG) \
-	  MYSQLD_EXPORTER_TAG=$(MYSQLD_EXPORTER_TAG) \
-	  MEMCACHED_IMAGE_TAG=$(MEMCACHED_IMAGE_TAG) \
-	  MEMCACHED_EXPORTER_TAG=$(MEMCACHED_EXPORTER_TAG) \
-	  VAULT_IMAGE_TAG=$(VAULT_IMAGE_TAG) \
-	  VAULT_INJECTOR_TAG=$(VAULT_INJECTOR_TAG) \
-	  ESO_IMAGE_TAG=$(ESO_IMAGE_TAG) \
-	  RABBITMQ_IMAGE_TAG=$(RABBITMQ_IMAGE_TAG) \
-	  K8S_ENTRYPOINT_TAG=$(K8S_ENTRYPOINT_TAG) \
-	  SQL_EXPORTER_TAG=$(SQL_EXPORTER_TAG) \
-	  SEEDER_IMAGE_TAG=$(SEEDER_IMAGE_TAG) \
-	  ALPINE_KUBECTL_TAG=$(ALPINE_KUBECTL_TAG) \
-	  envsubst < component-constructor.yaml > .keystone-cc.yaml
-	TMPDIR=/tmp ocm add componentversions \
-	  --file $(OCM_CTF) \
-	  --create \
-	  .keystone-cc.yaml
-	rm -f .keystone-cc.yaml
-	@echo "CTF built at $(OCM_CTF). Run: make -f Makefile.scikeystone ocm-sign"
-
-# ocm-sign: sign umbrella component (keystone-platform) with --recursive.
-# --recursive follows componentReferences and signs all sub-components in one pass.
-# Must use jsonNormalisation/v3 — the OCM controller does NOT support v4alpha1.
-.PHONY: ocm-sign
-ocm-sign:
-	ocm sign componentversions \
-	  --repo ctf::$(OCM_CTF) \
-	  --signature $(SIGNING_NAME) \
-	  --private-key $(SIGNING_KEY) \
-	  --recursive \
-	  $(OCM_PLATFORM_COMPONENT)
-	@echo "All components signed. Run: make ocm-push"
-
-# ocm-push: transfer the signed CTF to ghcr.io.
-# --copy-resources is intentionally OMITTED here.
-# Images are pre-copied to GHCR at correct paths via `docker buildx imagetools create`
-# (see ocm-image-copy-* targets). Using --copy-resources on a local CTF → OCI registry
-# strips only the registry host from image refs, doubling the path namespace
-# (e.g. ghcr.io/org/repo/ccloud/img:tag → org/repo/ccloud/img:tag stored under org/repo/
-# → ghcr.io/org/repo/org/repo/ccloud/img:tag). The on-site operator runs
-# `ocm transfer componentversion --copy-resources oci://ghcr.io/... oci://rbsc.local/...`
-# which is registry-to-registry and correctly strips the full source registry prefix.
-.PHONY: ocm-push
-ocm-push:
-	@test -n "$(GITHUB_TOKEN)" || (echo "Error: GITHUB_TOKEN env var not set"; exit 1)
-	ocm \
-	  transfer ctf \
-	  --overwrite \
-	  $(OCM_CTF) \
-	  oci://$(OCM_REGISTRY)
-	@echo "Pushed to $(OCM_REGISTRY). Run: make ocm-deploy"
-
-# ocm-fresh-push: rebuild CTF, sign, and push in one step.
-.PHONY: ocm-fresh-push
-ocm-fresh-push: ocm-build ocm-sign ocm-push
-	@echo "ocm-fresh-push complete."
-
-# ocm-signing-secret: create the RSA public key secret on the cluster.
-# The ComponentVersion CR references this secret for signature verification.
-# Run once per cluster (or after rotating keys).
-.PHONY: ocm-signing-secret
-ocm-signing-secret:
-	$(KC) kubectl create secret generic keystone-signing-pubkey \
-	  --from-file=$(SIGNING_NAME)=$(SIGNING_PUBKEY) \
-	  --namespace $(NAMESPACE) \
-	  --dry-run=client -o yaml | $(KC) kubectl apply -f -
-	@echo "keystone-signing-pubkey secret created in $(NAMESPACE)."
-
-# ocm-tls-cert-secret: copy ocm-registry-tls-certs from ocm-system to NAMESPACE.
-# FluxDeployer auto-sets certSecretRef on the OCIRepository it creates, pointing
-# to this secret in the target namespace — the OCIRepository pull will fail if it
-# doesn't exist there.
-.PHONY: ocm-tls-cert-secret
-ocm-tls-cert-secret:
-	@echo "Copying ocm-registry-tls-certs from ocm-system → $(NAMESPACE)..."
-	$(KC) kubectl get secret ocm-registry-tls-certs -n ocm-system -o json | \
-	  python3 -c "import sys,json; d=json.load(sys.stdin); \
-	    d['metadata']={'name':d['metadata']['name'],'namespace':'$(NAMESPACE)'}; \
-	    print(json.dumps(d))" | \
-	  $(KC) kubectl apply -f -
-	@echo "Done."
-
-# ocm-deploy: apply all OCM manifests (infra + keystone).
-# Vault, ESO, RabbitMQ, Keystone, and Seeder all start deploying concurrently.
-# After Vault is Ready: run vault-init vault-unseal vault-enable-kv vault-populate vault-token-secret
-# After ESO is Ready: run eso-apply-clusterstore eso-apply-externalsecrets
-# Then Flux self-heals RabbitMQ + Keystone once secrets are synced.
+# ocm-deploy: apply kro instances (InfraStack + KeystoneStack).
+# This is what deploy-cluster.sh runs at Steps 6 and 8.
+# After this, run vault-init / vault-unseal / vault-populate / eso-apply-* manually,
+# or use `make deploy` to run deploy-cluster.sh which does everything automatically.
 .PHONY: ocm-deploy
 ocm-deploy:
-	$(KC) kubectl apply -f ocm/infra-ocm-deploy.yaml
-	$(KC) kubectl apply -f ocm/keystone-ocm-deploy.yaml
-	@echo "OCM manifests applied. Watch: make ocm-status"
+	$(KC) kubectl apply -k ocm/deploy/
+	@echo "Waiting for CRDs (InfraStack, KeystoneStack)..."
+	@until $(KC) kubectl get crd infrastacks.kro.run >/dev/null 2>&1; do sleep 3; done
+	@until $(KC) kubectl get crd keystonestacks.kro.run >/dev/null 2>&1; do sleep 3; done
+	@echo "Applying InfraStack instance..."
+	$(KC) kubectl apply -f ocm/deploy/infra-instance.yaml
+	@echo "Applying KeystoneStack instance..."
+	$(KC) kubectl apply -f ocm/deploy/keystone-instance.yaml
+	@echo "OCM instances applied. Watch: make ocm-status-new"
 
-# ocm-status: show all OCM and Flux resources for all components.
+# ocm-status: show all OCM and Flux resources.
 .PHONY: ocm-status
 ocm-status:
-	@echo "\n── ComponentVersions ─────────────────────────────────────────────"
-	$(KC) kubectl get componentversion -n $(NAMESPACE) 2>/dev/null || echo "(none)"
-	@echo "\n── Resources ─────────────────────────────────────────────────────"
+	@echo "\n── kro instances ─────────────────────────────────────────────────"
+	$(KC) kubectl get keystonestack,infrastack -n $(NAMESPACE) 2>/dev/null || echo "(none)"
+	@echo "\n── OCM Repositories ──────────────────────────────────────────────"
+	$(KC) kubectl get repository.delivery.ocm.software -n $(NAMESPACE) 2>/dev/null || echo "(none)"
+	@echo "\n── OCM Components ────────────────────────────────────────────────"
+	$(KC) kubectl get component.delivery.ocm.software -n $(NAMESPACE) 2>/dev/null || echo "(none)"
+	@echo "\n── OCM Resources ─────────────────────────────────────────────────"
 	$(KC) kubectl get resource.delivery.ocm.software -n $(NAMESPACE) 2>/dev/null || echo "(none)"
-	@echo "\n── FluxDeployers ─────────────────────────────────────────────────"
-	$(KC) kubectl get fluxdeployer -n $(NAMESPACE) 2>/dev/null || echo "(none)"
 	@echo "\n── OCIRepositories ───────────────────────────────────────────────"
 	$(KC) kubectl get ocirepository -n $(NAMESPACE) 2>/dev/null || echo "(none)"
 	@echo "\n── HelmReleases ──────────────────────────────────────────────────"
@@ -844,8 +762,7 @@ ocm-status:
 	$(KC) kubectl get pods -n $(NAMESPACE) 2>/dev/null | grep -v "keep-image" || true
 
 # ocm-fresh-install: recover from a stuck HelmRelease.
-# Clears Helm history secrets + stuck jobs, restarts helm-controller, re-applies manifests.
-# Use when HelmRelease is stuck in a terminal error state after a failed install/upgrade.
+# Clears Helm history secrets, restarts helm-controller, re-applies kro instances.
 .PHONY: ocm-fresh-install
 ocm-fresh-install:
 	@echo "Clearing Helm history for keystone in $(NAMESPACE)..."
@@ -856,8 +773,8 @@ ocm-fresh-install:
 	@echo "Restarting helm-controller (clears any frozen goroutine)..."
 	$(KC) kubectl rollout restart deploy/helm-controller -n $(FLUX_SYSTEM_NS)
 	$(KC) kubectl rollout status deploy/helm-controller -n $(FLUX_SYSTEM_NS) --timeout=60s
-	$(KC) kubectl apply -f ocm/infra-ocm-deploy.yaml
-	$(KC) kubectl apply -f ocm/keystone-ocm-deploy.yaml
+	$(KC) kubectl apply -f ocm/deploy/infra-instance.yaml
+	$(KC) kubectl apply -f ocm/deploy/keystone-instance.yaml
 	@echo "Done. Watch: make ocm-status"
 
 # ─── Flux (status + recovery) ─────────────────────────────────────────────────
@@ -899,8 +816,8 @@ flux-fix:
 	$(KC) kubectl delete job -n $(NAMESPACE) -l application=$(APP) --ignore-not-found 2>/dev/null || true
 	$(KC) kubectl rollout restart deploy/helm-controller -n $(FLUX_SYSTEM_NS)
 	$(KC) kubectl rollout status deploy/helm-controller -n $(FLUX_SYSTEM_NS) --timeout=60s
-	$(KC) kubectl apply -f ocm/infra-ocm-deploy.yaml
-	$(KC) kubectl apply -f ocm/keystone-ocm-deploy.yaml
+	$(KC) kubectl apply -f ocm/deploy/infra-instance.yaml
+	$(KC) kubectl apply -f ocm/deploy/keystone-instance.yaml
 	@echo "Done. Watch with: make ocm-status"
 
 # ─── Stub CRDs ────────────────────────────────────────────────────────────────
@@ -952,10 +869,11 @@ coredns-verify:
 
 # ─── Troubleshooting ──────────────────────────────────────────────────────────
 
-# fix-immutable-roles: run once after the first successful Keystone bootstrap,
-# before deploying openstack-seeder. Keystone's 'epoxy' bootstrap marks the
-# built-in roles (admin, member, reader, service, manager) as immutable.
-# The seeder tries to update their descriptions and gets HTTP 403.
+# fix-immutable-roles: AUTOMATED by deploy-cluster.sh Step 9b.
+# Keep this target for manual recovery only — e.g. when you need to re-seed on an
+# existing cluster where deploy-cluster.sh wasn't used. Keystone's bootstrap marks
+# admin, member, reader, service, manager roles as immutable; the seeder gets HTTP 403.
+# Requires 'make keystone-port-forward' running in another terminal.
 .PHONY: fix-immutable-roles
 fix-immutable-roles:
 	@echo "Unsetting immutable flag on Keystone bootstrap roles."
@@ -984,18 +902,17 @@ fix-immutable-roles:
 	echo "Done. Run 'make seeder-restart' to trigger a fresh seeder attempt."
 
 # ─── openstack-seeder ─────────────────────────────────────────────────────────
-# The seeder is now fully OCM-managed — deployed via the FluxDeployer in
-# ocm/keystone-ocm-deploy.yaml. Run 'make ocm-deploy' to deploy it alongside
-# Keystone. No direct helm install needed.
+# The seeder is managed by the KeystoneStack kro instance. kro creates the
+# openstack-seeder HelmRelease after keystone is Ready. deploy-cluster.sh
+# (Steps 9b-9c) runs bootstrap + seeder reconciliation automatically.
 
-# seeder-helm-deploy: DEPRECATED — kept for reference only.
-# The seeder is now bundled in the OCM component and deployed via FluxDeployer.
-# Use 'make ocm-deploy' instead.
+# seeder-helm-deploy: for emergency direct install only (bypasses Flux + kro).
+# Normally use `make deploy` (runs deploy-cluster.sh) or `make deploy-full`.
 .PHONY: seeder-helm-deploy
 seeder-helm-deploy:
-	@echo "WARNING: seeder-helm-deploy is deprecated."
-	@echo "The seeder is now OCM-managed. Run 'make ocm-deploy' instead."
-	@echo "If you need to force a direct helm install (recovery only), run:"
+	@echo "WARNING: seeder-helm-deploy bypasses the kro+Flux managed pipeline."
+	@echo "Use 'make deploy' to run deploy-cluster.sh instead."
+	@echo "If you need an emergency direct helm install (recovery only), run:"
 	@echo "  helm upgrade --install openstack-seeder oci://keppel.eu-nl-1.cloud.sap/ccloud-helm/openstack-seeder \\"
 	@echo "    --version 0.1.0 --namespace $(NAMESPACE) -f seeder/seeder-values.yaml"
 
@@ -1066,14 +983,13 @@ keystone-verify:
 
 .PHONY: status
 status:
+	@echo "\n── kro instances ─────────────────────────────────────────────────"
+	$(KC) kubectl get keystonestack,infrastack -n $(NAMESPACE) 2>/dev/null || echo "(none)"
 	@echo "\n── Vault ─────────────────────────────────────────────────────────"
 	$(KC) kubectl get pods -n $(VAULT_NAMESPACE)
 	@echo "\n── External Secrets Operator ─────────────────────────────────────"
 	$(KC) kubectl get pods -n $(ESO_NAMESPACE)
 	$(KC) kubectl get externalsecret -n $(NAMESPACE) 2>/dev/null || echo "(none)"
-	@echo "\n── OCM resources ─────────────────────────────────────────────────"
-	$(KC) kubectl get componentversion,resource.delivery.ocm.software,fluxdeployer \
-		-n $(NAMESPACE) 2>/dev/null || echo "(none)"
 	@echo "\n── OCIRepository / HelmRelease ───────────────────────────────────"
 	$(KC) kubectl get ocirepository,helmrelease -n $(NAMESPACE) 2>/dev/null || echo "(none)"
 	@echo "\n── Pods ($(NAMESPACE)) ────────────────────────────────────────────"
@@ -1095,21 +1011,22 @@ logs-seeder:
 
 .PHONY: uninstall-keystone
 uninstall-keystone:
-	@echo "Removing Keystone OCM + Flux resources from $(NAMESPACE)..."
-	$(KC) kubectl delete fluxdeployer keystone -n $(NAMESPACE) --ignore-not-found
-	$(KC) kubectl delete resource.delivery.ocm.software keystone-chart -n $(NAMESPACE) --ignore-not-found
-	$(KC) kubectl delete componentversion keystone -n $(NAMESPACE) --ignore-not-found
-	$(KC) kubectl delete helmrelease keystone -n $(NAMESPACE) --ignore-not-found
-	$(KC) kubectl delete ocirepository -n $(NAMESPACE) --all --ignore-not-found 2>/dev/null || true
-	@echo "Done. Helm release and pods will be cleaned up by Flux."
+	@echo "Removing KeystoneStack instance and Flux resources from $(NAMESPACE)..."
+	$(KC) kubectl delete keystonestack keystone -n $(NAMESPACE) --ignore-not-found
+	$(KC) kubectl delete helmrelease keystone openstack-seeder -n $(NAMESPACE) --ignore-not-found
+	$(KC) kubectl delete ocirepository keystone-oci seeder-oci -n $(NAMESPACE) --ignore-not-found
+	$(KC) kubectl delete resource.delivery.ocm.software keystone-chart-resource seeder-chart-resource -n $(NAMESPACE) --ignore-not-found
+	@echo "Done. Helm releases and pods will be cleaned up by Flux."
 
 .PHONY: uninstall-all
 uninstall-all:
-	@echo "Removing all OCM resources from $(NAMESPACE)..."
-	$(KC) kubectl delete fluxdeployer,resource.delivery.ocm.software,componentversion \
-		--all -n $(NAMESPACE) --ignore-not-found 2>/dev/null || true
+	@echo "Removing kro instances from $(NAMESPACE)..."
+	$(KC) kubectl delete keystonestack,infrastack --all -n $(NAMESPACE) --ignore-not-found 2>/dev/null || true
 	@echo "Removing HelmReleases from $(NAMESPACE)..."
 	$(KC) kubectl delete helmrelease --all -n $(NAMESPACE) --ignore-not-found
+	@echo "Removing OCM resources from $(NAMESPACE)..."
+	$(KC) kubectl delete repository.delivery.ocm.software,component.delivery.ocm.software,resource.delivery.ocm.software \
+		--all -n $(NAMESPACE) --ignore-not-found 2>/dev/null || true
 	@echo "Removing ExternalSecrets..."
 	$(KC) kubectl delete externalsecret --all -n $(NAMESPACE) --ignore-not-found
 	@echo "Removing PVCs..."
@@ -1120,38 +1037,37 @@ uninstall-all:
 	$(KC) kubectl delete helmrelease vault -n $(NAMESPACE) --ignore-not-found 2>/dev/null || true
 	$(KC) kubectl delete namespace $(VAULT_NAMESPACE) --ignore-not-found
 	@echo "Removing ESO (HelmRelease + namespace)..."
-	$(KC) kubectl delete helmrelease external-secrets -n $(NAMESPACE) --ignore-not-found 2>/dev/null || true
+	$(KC) kubectl delete helmrelease eso -n $(NAMESPACE) --ignore-not-found 2>/dev/null || true
 	$(KC) kubectl delete namespace $(ESO_NAMESPACE) --ignore-not-found
 	@echo "Cleanup complete."
 
-# ─── Greenhouse-pattern OCM (new architecture) ────────────────────────────────
+# ─── OCM Bundle Build + Push ──────────────────────────────────────────────────
 #
-# Mirrors ocm-greenhouse/Makefile.ocm.
-# Uses new OCM k8s toolkit v0.21.0 API (Repository/Component/Resource/OCIRepository/HelmRelease)
-# instead of old FluxDeployer-based pattern.
+# These targets build OCM bundles locally and push them to GHCR for CI testing.
+# In production, GitHub Actions workflows handle this:
+#   build-push-ocm-bundle.yaml  →  pushes bundles to JFrog
+#   deploy.yaml                 →  transfers JFrog → Keppel (ON_SITE_*_REGISTRY)
 #
-# Workflow:
-#   make build-keystone    → assemble keystone OCM bundle (CTF) from ocm/keystone-component.yaml
-#   make push-keystone     → transfer CTF + all images to ghcr.io with --copy-resources
-#   make verify-keystone   → confirm component versions are accessible in registry
-#   make sign-sigstore-keystone → keyless Sigstore sign (requires GitHub OIDC or SPIFFE)
+# Local workflow (development only):
+#   make build-keystone        → assemble keystone OCM bundle (CTF)
+#   make push-keystone         → push CTF + images to GHCR with --copy-resources
+#   make verify-keystone       → confirm component versions accessible in registry
 #
-#   make build-prerequisites / push-prerequisites / verify-prerequisites / sign-sigstore-prerequisites  (vault+eso+rabbitmq)
+#   make build-prerequisites   → assemble infra bundle (vault+eso+rabbitmq)
+#   make push-prerequisites    → push infra bundle to GHCR
 #
 #   make deploy-apply              → kubectl apply -k ocm/deploy/ (RGDs + namespace)
-#   make deploy-instance-keystone  → apply KeystoneStack CR (after kro processes RGD)
+#   make deploy-instance-keystone  → apply KeystoneStack CR
 #   make deploy-instance-infra     → apply InfraStack CR
 #   make deploy-full               → deploy-apply + both instances (in order)
 #
 # Prerequisites: ocm CLI (>= v0.48.0), cosign, Helm, kubectl
-# Version pins live in versions.env — source it or export vars before running.
 
-INFRA_VERSION       ?= 1.0.0
-KEYSTONE_BUNDLE       ?= keystone-bundle.ctf
-PREREQUISITES_BUNDLE  ?= prerequisites-bundle.ctf
-SIG_NAME              ?= keystone-release
-SIG_ALGORITHM         ?= sigstore-v2
-KEYSTONE_OCM_REGISTRY    ?= ghcr.io/$(GITHUB_USER)/keystone
+KEYSTONE_BUNDLE         ?= keystone-bundle.ctf
+PREREQUISITES_BUNDLE    ?= prerequisites-bundle.ctf
+SIG_NAME                ?= keystone-release
+SIG_ALGORITHM           ?= sigstore-v2
+KEYSTONE_OCM_REGISTRY   ?= ghcr.io/$(GITHUB_USER)/keystone
 PREREQUISITES_OCM_REGISTRY ?= ghcr.io/$(GITHUB_USER)/keystone-prerequisites
 
 # ── Build ──────────────────────────────────────────────────────────────────────
@@ -1310,55 +1226,7 @@ deploy-full: deploy-apply
 	$(KC) kubectl apply -f ocm/deploy/infra-instance.yaml
 	@echo "deploy-full complete. Watch: make ocm-status-new"
 
-# ocm-controller-install-v2: install OCM k8s toolkit (new API) via the greenhouse bootstrap flow.
-#
-# The OCM k8s toolkit chart has no versioned OCI tags — it is only accessible via the
-# prerequisites OCM bundle pushed by CI. This target:
-#   1. Creates the greenhouse namespace + GHCR pull secret
-#   2. Creates helm-controller cluster-admin ClusterRoleBinding (needed for CRD installs)
-#   3. Applies ocm-greenhouse/deploy/bootstrap-rgd.yaml (registers GreenhouseBootstrap CRD)
-#   4. Waits for the CRD to be ready
-#   5. Applies ocm/deploy/bootstrap-instance-keystone.yaml
-#   6. Annotates OCIRepository to trigger immediate reconciliation (skip 10m wait)
-#   7. Waits for the OCM controller HelmRelease to become Ready
-#
-# Prerequisites: GITHUB_TOKEN env var, Flux + kro already installed on the shoot cluster.
-# The prerequisites bundle must already be at ghcr.io/$(GITHUB_USER)/prerequisites.
-BOOTSTRAP_NS         ?= greenhouse
-PREREQUISITES_REGISTRY ?= ghcr.io/$(GITHUB_USER)/prerequisites
-
-.PHONY: ocm-controller-install-v2
-ocm-controller-install-v2:
-	@echo "── Step 1: create $(BOOTSTRAP_NS) namespace ──────────────────────────────────"
-	$(KC) kubectl create namespace $(BOOTSTRAP_NS) --dry-run=client -o yaml | $(KC) kubectl apply -f -
-	@echo "── Step 2: create GHCR pull secret in $(BOOTSTRAP_NS) ───────────────────────"
-	$(KC) kubectl create secret docker-registry ghcr-bootstrap-creds \
-	  --docker-server=ghcr.io \
-	  --docker-username=$(GITHUB_USER) \
-	  --docker-password=$(GITHUB_TOKEN) \
-	  --namespace $(BOOTSTRAP_NS) \
-	  --dry-run=client -o yaml | $(KC) kubectl apply -f -
-	@echo "── Step 3: grant helm-controller cluster-admin (needed for cluster-scoped CRDs) ─"
-	$(KC) kubectl create clusterrolebinding helm-controller-cluster-admin \
-	  --clusterrole=cluster-admin \
-	  --serviceaccount=flux-system:helm-controller \
-	  --dry-run=client -o yaml | $(KC) kubectl apply -f -
-	@echo "── Step 4: apply bootstrap RGD (registers GreenhouseBootstrap CRD) ──────────"
-	$(KC) kubectl apply -f ocm-greenhouse/deploy/bootstrap-rgd.yaml
-	@echo "── Step 5: wait for greenhousebootstraps.kro.run CRD ────────────────────────"
-	@until $(KC) kubectl get crd greenhousebootstraps.kro.run >/dev/null 2>&1; do \
-	  echo "  waiting for CRD..."; sleep 10; done
-	@echo "── Step 6: apply bootstrap instance ─────────────────────────────────────────"
-	$(KC) kubectl apply -f ocm/deploy/bootstrap-instance-keystone.yaml
-	@echo "── Step 7: trigger immediate OCIRepository reconciliation (skip 10m interval) ─"
-	$(KC) kubectl annotate ocirepository ocm-controller-bootstrap -n $(BOOTSTRAP_NS) \
-	  reconcile.fluxcd.io/requestedAt="$$(date +%s)" --overwrite || true
-	@echo "── Step 8: wait for OCM controller HelmRelease (up to 10m) ──────────────────"
-	$(KC) kubectl wait --for=condition=Ready helmrelease/ocm-k8s-toolkit \
-	  -n $(BOOTSTRAP_NS) --timeout=10m
-	@echo "OCM k8s toolkit ready (chart v0.21.0 / controller v0.21.0)."
-
-# ocm-status-new: show OCM resources for new controller API.
+# ocm-status-new: show OCM resources for new controller API (alias for ocm-status).
 .PHONY: ocm-status-new
 ocm-status-new:
 	@echo "\n── OCM Repositories ──────────────────────────────────────────────"
