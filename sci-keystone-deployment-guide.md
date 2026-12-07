@@ -1,7 +1,7 @@
 # SAP SCI Keystone Deployment Guide
 
-> Deploying SAP's Keystone on a personal Gardener shoot cluster (`k8s-release`)
-> using HashiCorp Vault + External Secrets Operator + OCM + Flux
+> Deploying SAP's Keystone on a Gardener shoot cluster
+> using HashiCorp Vault + ESO + OCM + kro + Flux
 > instead of Concourse CI/CD.
 
 ---
@@ -9,93 +9,109 @@
 ## Why this guide exists
 
 SAP's SCI production deploys Keystone via Concourse pipelines.
-This guide replaces that with OCM + Flux on a personal cluster, using:
+This guide replaces that with a **single automated script** on a personal or on-site cluster, using:
 
-- **HashiCorp Vault** (local, on-cluster) — replaces SAP's central Vault for secrets
+- **HashiCorp Vault** (on-cluster) — replaces SAP's central Vault for secrets
 - **External Secrets Operator (ESO)** — syncs Vault secrets → K8s Secrets
 - **Local RabbitMQ** — replaces Hermes (SAP's audit notification bus)
-- **OCM controller** (`delivery.ocm.software/v1alpha1`) — fetches + verifies signed component from OCI registry
-- **Flux** (helm-controller) — deploys the HelmRelease created by OCM's FluxDeployer
+- **OCM k8s toolkit** (`delivery.ocm.software/v1alpha1`) — resolves chart OCI URLs from Keppel
+- **kro** (`ResourceGraphDefinition`) — expands a single CR into the full OCM + Flux resource graph
+- **Flux** (helm-controller) — deploys HelmReleases from OCIRepository sources
 
 ---
 
-## Comparison: Concourse (production) vs OCM+Flux (this guide)
+## Comparison: Concourse (production) vs this guide
 
-| Step | Concourse (production) | This guide (OCM + Flux) |
+| Step | Concourse (production) | This guide (OCM + kro + Flux) |
 |---|---|---|
-| Secrets storage | SAP central Vault | Local HashiCorp Vault on cluster |
+| Secrets storage | SAP central Vault | On-cluster HashiCorp Vault |
 | Secret injection | Vault agent / pipeline resolves `vault+kvv2:///` URIs | ESO → K8s Secret → HelmRelease `valuesFrom` |
-| Audit notifications | SAP Hermes (`hermes-rabbitmq-notifications.hermes`) | Local RabbitMQ in `monsoon3` namespace |
-| Chart source | `keppel.eu-de-1.cloud.sap/ccloud-helm` (direct OCI pull) | OCM component on `ghcr.io/sofiyadesaisap/keystone-ctf` (signed, verified) |
-| Deploy trigger | Concourse pipeline job | `make ocm-deploy` / `kubectl apply` |
-| Signature verification | None | RSA + jsonNormalisation/v3 via OCM controller |
-| Seeding | Concourse runs seeder pipeline | openstack-seeder helm deploy |
-| Namespace | `monsoon3` | `monsoon3` (same) |
+| Audit notifications | SAP Hermes (`hermes-rabbitmq-notifications.hermes`) | On-cluster RabbitMQ in `monsoon3` |
+| Chart source | `keppel.eu-de-1.cloud.sap/ccloud-helm` (direct OCI pull) | OCM bundle in on-site Keppel (air-gapped) |
+| Deploy trigger | Concourse pipeline job | `./ocm/deploy-cluster.sh` (single script) |
+| Signature verification | None | OCM component provenance |
+| Bootstrap (admin user) | Concourse pipeline | Automated in `deploy-cluster.sh` Step 9b |
+| Immutable role fix | Manual or Concourse | Automated in `deploy-cluster.sh` Step 9b |
+| Seeding | Concourse runs seeder pipeline | openstack-seeder Helm chart (kro-managed) |
+| Upgrade trigger | Concourse pipeline re-run | OCM detects new version in Keppel → Flux upgrades |
 
 ---
 
 ## Full Architecture
 
 ```
-Local workstation
-  │
-  ├── ocm add componentversions   (pack keystone-0.13.3.tgz as OCM component)
-  ├── ocm sign componentversions  (RSA sign)
-  └── ocm transfer ctf            (push to ghcr.io/sofiyadesaisap/keystone-ctf)
+Keppel (on-site OCI registry)
+  ├── ocm.software/sap/keystone/core         keystone chart + seeder chart
+  └── ocm.software/sap/keystone/infra/*      cert-manager, OCM controller,
+                                              Flux, kro, Vault, ESO, RabbitMQ
 
-ghcr.io/sofiyadesaisap/keystone-ctf (GitHub Container Registry)
-  └── ocm.software/sap/keystone:0.13.3  (signed component)
-       └── resource: keystone-chart (helmChart tgz, label-patched)
-
-Your Gardener Shoot (k8s-release)
+Target cluster (Gardener shoot / on-site)
   │
-  ── ocm-system namespace ──────────────────────────────────────────────
-  OCM Controller (v0.33.0)
+  ├── Phase 0  deploy-cluster.sh bootstraps platform tools from Keppel
+  │               cert-manager → OCM controller → Flux → kro
+  │               (skipped if namespace already has Running pods)
   │
-  ── monsoon3 namespace ────────────────────────────────────────────────
-  ComponentVersion: keystone          ← fetches + verifies RSA signature
-    └── Resource: keystone-chart      ← extracts chart as OCI Snapshot
-         └── FluxDeployer: keystone   ← creates and manages:
-              ├── OCIRepository: keystone-chart  (Flux source → Snapshot)
-              └── HelmRelease: keystone          (chart: keystone@0.13.3+<digest>)
-                   ├── MariaDB   (subchart, enabled: true)
-                   ├── Memcached (subchart, enabled: true)
-                   ├── keystone-api Deployment
-                   └── keystone-cron Deployment
+  ├── Steps 2-5  namespaces, registry secret, stub CRDs, kro RGDs
+  │               kubectl apply -k ocm/deploy/
+  │               → registers InfraStack CRD  (from infra-kro-rgd.yaml)
+  │               → registers KeystoneStack CRD (from keystone-kro-rgd.yaml)
+  │
+  ├── Step 6   InfraStack CR applied
+  │               kro expands →
+  │                 OCM Repository → OCM Component → OCM Resource (vault-chart)
+  │                   resource.access.toOCI() → Flux OCIRepository → vault HelmRelease
+  │               (same for eso, rabbitmq)
+  │
+  ├── Steps 6b-6e  Vault init + populate + ESO sync
+  │               All credentials auto-generated (no manual secret files)
+  │               ESO syncs → keystone-helm-values, seeder-values, rabbitmq-secrets
+  │
+  ├── Steps 7-9  KeystoneStack CR applied
+  │               kro expands →
+  │                 OCM Repository → OCM Component → OCM Resource (keystone-chart)
+  │                   resource.access.toOCI() → Flux OCIRepository → keystone HelmRelease
+  │                 OCM Resource (seeder-chart)
+  │                   resource.access.toOCI() → Flux OCIRepository → openstack-seeder HelmRelease
+  │
+  └── Steps 9b-9c  Bootstrap + seed
+        keystone-manage bootstrap
+        PATCH immutable roles to immutable:false
+        OpenstackSeed seeded successfully ✓
+        Patch cloudAdminProjectId with real admin project UUID
 
   ── vault namespace ───────────────────────────────────────────────────
   HashiCorp Vault (standalone, file backend)
   └── KV v2 mount: secrets/
-       ├── test/keystone/keystone-user/admin       → password
-       ├── test/keystone/mariadb-user/keystone     → password
-       ├── test/keystone/mariadb-user/root         → password
-       ├── test/keystone/mariadb-user/backup       → user, password
-       ├── test/keystone/mariadb-user/metis        → username, pass
-       ├── test/keystone/keystone-fernet-secrets/default → 0, 1, 2
-       ├── test/keystone/keystone-credentials-secrets/default → 0, 1
-       └── test/hermes/rabbitmq-user/notifications-keystone → user, pw
+       ├── test/keystone/keystone-user/admin
+       ├── test/keystone/mariadb-user/{keystone,root,backup,metis}
+       ├── test/keystone/keystone-fernet-secrets/default  (0, 1, 2)
+       ├── test/keystone/keystone-credentials-secrets/default (0, 1)
+       ├── test/hermes/rabbitmq-user/notifications-keystone
+       ├── test/shared/radius-auth/default
+       └── test/keystone/db-backup/swift  (Swift App Credential for backup)
 
   ── external-secrets namespace ────────────────────────────────────────
   External Secrets Operator
-  └── ClusterSecretStore: vault-store (token auth via vault-token)
-  └── ExternalSecret: keystone-helm-values → K8s Secret (monsoon3)
-       key: values.yaml  ← all Keystone + MariaDB secrets in one YAML
-
-  RabbitMQ (plain Deployment, official rabbitmq:3.13-management image)
-  └── svc: rabbitmq.monsoon3.svc.cluster.local:5672
+  ClusterSecretStore: vault-store (token auth via vault-token secret)
+  ExternalSecrets → K8s Secrets in monsoon3:
+    keystone-helm-values  (all keystone + MariaDB secrets in one YAML)
+    seeder-values         (admin password for seeder auth)
+    rabbitmq-secrets      (RabbitMQ credentials)
+    keystone-fernet       (Fernet keys — creationPolicy: Merge)
 ```
 
 ---
 
 ## Prerequisites
 
-- [ ] Gardener shoot cluster running, kubeconfig at `../kubeconfig-for-shoot.yaml`
-- [ ] OCM CLI (`ocm` v0.48.0) installed locally
-- [ ] RSA signing keypair exists: `ocm/keystone-signing-key.pem` + `ocm/keystone-signing-key-pub.pem`
-- [ ] cert-manager installed on cluster (Phase 0)
-- [ ] OCM controller v0.33.0 installed on cluster (Phase 0)
-- [ ] Flux installed on cluster (Phase 0)
-- [ ] GitHub Actions ARC runner installed on the CI cluster (Phase CI — once only)
+- [ ] Gardener shoot cluster running, kubeconfig available
+- [ ] OCM CLI (`ocm` v0.48.0+) installed locally
+- [ ] `kubectl`, `jq` on PATH
+- [ ] OCM bundles (keystone + infra) already in `ON_SITE_INFRA_REGISTRY` / `ON_SITE_KEYSTONE_REGISTRY`
+  - In practice: GitHub Actions CI/CD (`build-push-ocm-bundle.yaml` → `deploy.yaml`) handles this
+- [ ] OpenStack Application Credential for Swift DB backup (`DB_BACKUP_CREDENTIAL_ID` + `DB_BACKUP_CREDENTIAL_SECRET`)
+
+> The deploy script bootstraps cert-manager, OCM controller, Flux, and kro from Keppel itself — you do **not** need to install them manually before running the script.
 
 ---
 
@@ -105,28 +121,14 @@ The CI workflow (`build-push-ocm-bundle.yaml`) needs to pull the keystone Helm c
 `keppel.eu-nl-1.cloud.sap`, which is only resolvable within SAP's internal network. GitHub's
 hosted runners (`ubuntu-latest`) cannot reach it.
 
-**Solution:** Deploy a self-hosted GitHub Actions runner as a pod inside your Gardener shoot
-cluster. The pod runs in SAP's network, can reach Keppel, and also has internet access to push
-to JFrog. This is a **one-time setup** — the same runner handles CI/CD for all future deployments.
-
-### What you need
-
-A **fine-grained GitHub PAT** (Personal Access Token):
-1. Go to GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens
-2. Set repository access: `SofiyaDesaiSAP/sci-keystone`
-3. Grant permissions: **Actions** → Read and Write
-4. Copy the token
+**Solution:** Deploy a self-hosted GitHub Actions runner as a pod inside your Gardener shoot.
 
 ### Install
 
 ```bash
-export GITHUB_TOKEN=<your-fine-grained-PAT>
+export GITHUB_TOKEN=<your-fine-grained-PAT>  # Actions: Read and Write on this repo
 make -f Makefile.scikeystone arc-runner-install
 ```
-
-This installs two things in the cluster:
-- **ARC controller** (`arc-systems` namespace) — watches GitHub for queued jobs
-- **Runner scale set** (`arc-runners` namespace, label `sci-keystone-runner`) — the actual runner pods
 
 ### Verify
 
@@ -134,36 +136,27 @@ This installs two things in the cluster:
 make -f Makefile.scikeystone arc-runner-status
 ```
 
-You should see runner pods in `arc-runners` with status `Running`. In GitHub → repo Settings →
-Actions → Runners you will also see `sci-keystone-runner` listed as online.
+### GitHub Actions secrets required
 
-### Add GitHub secrets for JFrog
-
-Go to repo **Settings → Secrets and variables → Actions → New repository secret** and add:
-
-| Secret name         | Value                                      |
-|---------------------|--------------------------------------------|
-| `ARTIFACTORY_USER`  | Your JFrog username                        |
-| `ARTIFACTORY_TOKEN` | Your JFrog API token (not password)        |
-
-The `deploy.yaml` workflow additionally needs:
-
-| Secret / Variable   | Value                                      |
-|---------------------|--------------------------------------------|
-| `KEPPEL_USER`       | Secret: your Keppel username               |
-| `KEPPEL_TOKEN`      | Secret: your Keppel token                  |
-| `ON_SITE_REGISTRY`  | Variable: `keppel.eu-nl-1.cloud.sap/cloud-infrastructure-release-management` |
+| Secret / Variable | Value |
+|---|---|
+| `ARTIFACTORY_USER` | JFrog username |
+| `ARTIFACTORY_TOKEN` | JFrog API token |
+| `KEPPEL_USER` | Keppel username |
+| `KEPPEL_TOKEN` | Keppel token |
+| `ON_SITE_REGISTRY` (variable) | `keppel.eu-nl-1.cloud.sap/cloud-infrastructure-release-management` |
 
 ---
 
 ## Vault Secrets Structure
 
 All secrets mirror SAP production Vault paths (`vault+kvv2:///secrets/<region>/...`),
-replacing `<region>` with `test` for this local deployment.
+replacing `<region>` with `test` for this deployment. `deploy-cluster.sh` auto-generates
+all passwords/keys — you never need to set them manually.
 
 ```
 secrets/test/keystone/keystone-user/admin
-  password          — Keystone admin password (20 chars, no special chars)
+  password          — Keystone admin password (20 chars, alphanumeric)
 
 secrets/test/keystone/mariadb-user/keystone
   password          — MariaDB keystone user password
@@ -172,29 +165,30 @@ secrets/test/keystone/mariadb-user/root
   password          — MariaDB root password
 
 secrets/test/keystone/mariadb-user/backup
-  user              — MariaDB backup username
+  user              — MariaDB backup username ("keystone-backup")
   password          — MariaDB backup password
 
 secrets/test/keystone/mariadb-user/metis
-  username          — MariaDB metis username
+  username          — MariaDB metis username ("keystone-metis")
   password          — MariaDB metis password
 
 secrets/test/keystone/keystone-fernet-secrets/default
-  0, 1, 2           — Fernet keys (token encryption, base64)
+  0, 1, 2           — Fernet keys (token encryption, URL-safe base64 with padding)
 
 secrets/test/keystone/keystone-credentials-secrets/default
-  0, 1              — Credential encryption keys (base64)
+  0, 1              — Credential encryption keys (same format)
 
 secrets/test/hermes/rabbitmq-user/notifications-keystone
-  username          — RabbitMQ user for audit notifications
+  username          — RabbitMQ user ("keystone-notifications")
   password          — RabbitMQ password
 
 secrets/test/shared/radius-auth/default
-  secret            — RADIUS secret (stub value for test)
-```
+  secret            — RADIUS secret (stub "dummy-radius-secret")
 
-> Generate password: `openssl rand -base64 20 | tr -d '+/=' | cut -c1-20`
-> Generate fernet key: `python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
+secrets/test/keystone/db-backup/swift
+  auth_url, application_credential_id, application_credential_secret,
+  region_name, container_name  — Swift object store for MariaDB backups
+```
 
 ---
 
@@ -202,364 +196,175 @@ secrets/test/shared/radius-auth/default
 
 | File | Purpose |
 |---|---|
-| `Makefile.scikeystone` | All deployment commands |
-| `component-constructor.yaml` | OCM component descriptor — bundles `keystone-0.13.3.tgz` + `openstack-seeder-0.1.0.tgz` |
-| `charts/keystone-0.13.3.tgz` | Patched keystone Helm chart (`Chart.Version` labels use `\| replace "+" "_"`) |
-| `charts/openstack-seeder-0.1.0.tgz` | Patched openstack-seeder Helm chart (same label patch) |
-| `ocm/keystone-ocm-deploy.yaml` | ComponentVersion + Resource (×2) + FluxDeployer (×2) manifests for keystone + seeder |
-| `ocm/keystone-signing-key-pub.pem` | RSA public key — stored in `keystone-signing-pubkey` K8s Secret |
-| `ocm/keystone-signing-key.pem` | RSA private key — **gitignored, never commit** |
+| `ocm/deploy-cluster.sh` | **Main deploy script** — single automated, idempotent, air-gapped entry point |
+| `ocm/deploy/keystone-kro-rgd.yaml` | kro ResourceGraphDefinition for `KeystoneStack` |
+| `ocm/deploy/infra-kro-rgd.yaml` | kro ResourceGraphDefinition for `InfraStack` |
+| `ocm/deploy/keystone-instance.yaml` | `KeystoneStack` CR — applied by deploy script Step 8 |
+| `ocm/deploy/infra-instance.yaml` | `InfraStack` CR — applied by deploy script Step 6 |
+| `ocm/deploy/kustomization.yaml` | kustomize overlay — applies RGDs + namespace |
+| `ocm/keystone-component.yaml` | OCM component descriptor for keystone + seeder charts |
+| `ocm/infra-component.yaml` | OCM component descriptor for infra charts |
+| `eso/clusterstore.yaml` | ESO `ClusterSecretStore` → Vault token auth |
+| `eso/externalsecrets.yaml` | ESO `ExternalSecret` CRs (keystone-helm-values, seeder-values, rabbitmq-secrets, keystone-fernet) |
+| `crds/` | Stub CRDs: OpenstackSeed, SentryProject, PrometheusRule, PriorityClasses |
 | `vault/vault-init.json` | Vault unseal keys + root token — **gitignored, never commit** |
-| `eso/clusterstore.yaml` | ESO ClusterSecretStore → Vault token auth |
-| `eso/externalsecrets.yaml` | ExternalSecret CRs — `keystone-helm-values`, `seeder-values`, `rabbitmq-secrets` |
-| `rabbitmq/rabbitmq-deployment.yaml` | RabbitMQ plain Deployment + Service (official image, no Bitnami) |
-| `seeder/seeder-values.yaml` | openstack-seeder non-secret values (reference — values are now inline in FluxDeployer) |
-| `crds/` | Stub CRDs: OpenstackSeed, SentryProject, PrometheusRule |
+| `Makefile.scikeystone` | Make targets for manual ops, status checks, recovery |
 
 ---
 
 ## Step-by-Step Deployment
 
-### Phase 0 — Install cluster-level prerequisites (one-time per cluster)
+### The automated path (recommended)
 
-These must be installed before anything else. OCM controller depends on cert-manager for its internal TLS registry.
-
-**0a — cert-manager**
 ```bash
-helm upgrade --install cert-manager \
-  oci://ghcr.io/cloudoperators/greenhouse-extensions/charts/cert-manager \
-  --namespace cert-manager \
-  --create-namespace \
-  --version v1.20.1 \
-  --set installCRDs=true \
-  --wait --timeout 5m
+export KUBECONFIG=/path/to/gardener-shoot-kubeconfig.yaml
+export ON_SITE_KEYSTONE_REGISTRY=keppel.eu-nl-1.cloud.sap/cloud-infrastructure-release-management
+export ON_SITE_INFRA_REGISTRY=keppel.eu-nl-1.cloud.sap/cloud-infrastructure-release-management
+export DB_BACKUP_CREDENTIAL_ID=<app-credential-id>
+export DB_BACKUP_CREDENTIAL_SECRET=<app-credential-secret>
+
+# Optional — set if Keppel requires auth
+export KEPPEL_USER=<username>
+export KEPPEL_TOKEN=<token>
+
+./ocm/deploy-cluster.sh
 ```
 
-**0b — OCM controller v0.33.0**
-```bash
-helm upgrade --install ocm-controller \
-  oci://ghcr.io/open-component-model/helm/ocm-controller \
-  --namespace ocm-system \
-  --create-namespace \
-  --version v0.33.0 \
-  --set tlsCert.generateTlsCert=true \
-  --wait --timeout 5m
-```
-
-> `--set tlsCert.generateTlsCert=true` is **required** — the default is `false`. Without it the `ocm-registry-tls-certs` secret is never created and OCM pods stay in `ContainerCreating`. This secret is also needed in Phase 5a.
-
-Wait for the TLS secret before continuing:
-```bash
-kubectl get secret ocm-registry-tls-certs -n ocm-system
-```
-
-**0c — Flux**
-```bash
-flux install
-```
-
-Verify all three are running:
-```bash
-kubectl get pods -n cert-manager
-kubectl get pods -n ocm-system
-kubectl get pods -n flux-system
-```
+The script is idempotent — safe to re-run if interrupted. Each step checks whether it has already been completed.
 
 ---
 
-### Phase 1 — Cluster setup
+### What the script does (phase by phase)
+
+#### Phase 0 — Bootstrap platform tools from Keppel
+
+Downloads cert-manager, OCM controller, Flux, and kro Helm charts directly from the infra OCM bundle in Keppel. Installs each via `helm upgrade --install`. Skips any tool that already has Running pods in its namespace.
+
+This is the **only** step that requires Keppel to be reachable. Everything that follows runs entirely within the cluster.
+
+#### Step 2 — Namespaces
+
+Creates `monsoon3`, `vault`, `external-secrets` with `--dry-run=client -o yaml | kubectl apply -f -` (idempotent).
+
+#### Step 3 — Registry pull secret
+
+Creates `keystone-ocm-registry-creds` in all three namespaces. With auth credentials this is a `docker-registry` secret; without credentials it is an empty `dockerconfigjson` secret (anonymous pull).
+
+The secret name `keystone-ocm-registry-creds` matches what `KeystoneStack.spec.registrySecretName` references in the kro RGD.
+
+#### Step 4 — Stub CRDs
+
+Applies `crds/` — OpenstackSeed, PrometheusRule, SentryProject, and PriorityClass stub CRDs. Required before the keystone chart deploys (the chart references these types).
+
+#### Step 5 — kro ResourceGraphDefinitions
 
 ```bash
-make -f Makefile.scikeystone setup
-make -f Makefile.scikeystone crds-apply
-make -f Makefile.scikeystone coredns-rewrite
-make -f Makefile.scikeystone coredns-verify
+kubectl apply -k ocm/deploy/
 ```
 
-Creates namespaces (`monsoon3`, `vault`, `external-secrets`), labels nodes with
-`openstack-control-plane=enabled`, applies stub CRDs, and patches CoreDNS for SAP DNS.
+Applies the namespace and both RGDs. kro processes each RGD and registers the corresponding CRD (`infrastacks.kro.run`, `keystonestacks.kro.run`). The script waits for both CRDs to reach `Established`.
+
+#### Step 6 — InfraStack
+
+Applies `ocm/deploy/infra-instance.yaml` (after substituting `ON_SITE_INFRA_REGISTRY`). kro immediately creates the OCM Repository, Component, and three Resource objects. The script triggers an immediate Flux reconciliation by annotating the OCIRepositories, then waits for the vault HelmRelease to be Ready.
+
+#### Step 6b — Vault init + unseal
+
+Checks whether Vault is already initialized (`vault status -format=json`). If not, runs:
+```bash
+vault operator init -key-shares=1 -key-threshold=1 -format=json > vault/vault-init.json
+```
+
+Saves the output to `vault/vault-init.json` (gitignored). Then unconditionally runs `vault operator unseal` (idempotent — no-op if already unsealed). Enables KV v2 at `secrets/`.
+
+#### Step 6c — Populate Vault
+
+Checks whether `secrets/test/keystone/keystone-user/admin` already exists. If not, generates all credentials using `openssl rand` and `_fernet_key()`, then writes them to Vault.
+
+Fernet keys: generated with `openssl rand 32 | base64 | tr '+/' '-_'` — URL-safe base64 with `=` padding preserved. Valid Fernet keys are exactly 44 chars (32 bytes → base64 with one trailing `=`).
+
+#### Step 6d-e — ESO
+
+Waits for the ESO HelmRelease, then applies `eso/clusterstore.yaml` and `eso/externalsecrets.yaml`. Waits for each ExternalSecret to show `Ready=True` before continuing.
+
+#### Step 7b — MariaDB PVC
+
+Pre-creates the `db-keystone-pvclaim` PVC. The SAP MariaDB subchart uses `autoprovision: false` and expects a PVC to already exist before the MariaDB pod starts.
+
+#### Steps 8-9 — KeystoneStack
+
+Applies `ocm/deploy/keystone-instance.yaml`, waits for the keystone HelmRelease, then waits for the openstack-seeder HelmRelease.
+
+If the keystone HelmRelease enters `InstallFailed` or `UpgradeFailed`:
+- Deletes stale Helm hook Jobs (immutable `spec.template` workaround)
+- Forces retry via `suspend:true → suspend:false`
+
+#### Step 9b — Bootstrap + immutable role fix
+
+Checks if bootstrap already ran by attempting an admin token request. If HTTP 201 is returned, skips bootstrap. Otherwise runs:
+
+```bash
+keystone-manage bootstrap \
+  --bootstrap-password "$ADMIN_PASS" \
+  --bootstrap-admin-url    "http://keystone.monsoon3.svc.cluster.local:5000/v3" \
+  --bootstrap-internal-url "http://keystone.monsoon3.svc.cluster.local:5000/v3" \
+  --bootstrap-public-url   "http://identity-3.${REGION}.${TLD}:5000/v3" \
+  --bootstrap-region-id    "${REGION}"
+```
+
+Then obtains a **system-scoped** token (`scope: {system: {all: true}}`) and PATCHes each immutable role to `{"role":{"options":{"immutable":false}}}`. Annotates the `OpenstackSeed` to trigger immediate reconciliation. Waits for `seeded successfully` (up to 5 minutes).
+
+#### Step 9c — cloudAdminProjectId
+
+Queries the admin project UUID from the Keystone API, then patches the live `KeystoneStack` instance:
+
+```bash
+kubectl patch keystonestack keystone -n monsoon3 --type=merge \
+  -p '{"spec":{"cloudAdminProjectId":"<uuid>"}}'
+```
+
+This propagates through kro to the keystone HelmRelease values, updating `api.cloudAdminProjectId` for Keystone's policy engine.
 
 ---
 
-### Phase 2 — Deploy HashiCorp Vault
+## Upgrading Keystone
 
+When a new chart version or image tag is available:
+
+**1. Update the CI bundle**
+
+Bump `KEYSTONE_VERSION` and/or image tags in `ocm/keystone-component.yaml` (and `Makefile.scikeystone` for local builds), then push. GitHub Actions builds the new OCM bundle and transfers it to Keppel.
+
+**2. Cluster picks it up automatically** (if `suspend: false`)
+
+The OCM Component CR uses a semver lower bound (`>=0.13.3`). When a higher matching version lands in Keppel, the OCM controller resolves it, the Resource CR gets a new digest, and Flux's OCIRepository triggers a HelmRelease upgrade. No manual action needed.
+
+**To gate an upgrade** (defer until you're ready):
 ```bash
-make -f Makefile.scikeystone vault-deploy
-# Wait until vault-0 shows STATUS=Running (0/1 is expected — sealed but running)
-make -f Makefile.scikeystone vault-init      # saves to vault/vault-init.json (gitignored)
-make -f Makefile.scikeystone vault-unseal    # pod becomes 1/1 Ready after this
-make -f Makefile.scikeystone vault-enable-kv
-make -f Makefile.scikeystone vault-populate
-make -f Makefile.scikeystone vault-token-secret   # MUST run here, before Phase 3 ESO clusterstore
-make -f Makefile.scikeystone vault-status
-```
-<img width="1666" height="888" alt="Screenshot 2026-09-07 at 16 12 55" src="https://github.wdf.sap.corp/user-attachments/assets/ecd00a12-a7b8-4719-9cdb-e3d4e534fc16" />
-
-
-**Important notes:**
-- `vault/vault-init.json` is gitignored — save the unseal keys and root token somewhere safe
-- `vault-token-secret` MUST be run before `eso-apply-clusterstore` — ESO needs it to authenticate to Vault
-- `vault-init` waits for `status.phase=Running`, NOT `condition=Ready` — Vault never becomes Ready until unsealed
-
----
-
-### Phase 3 — External Secrets Operator
-
-```bash
-make -f Makefile.scikeystone eso-deploy
-# vault-token-secret was already created in Phase 2 — no need to repeat
-make -f Makefile.scikeystone eso-apply-clusterstore
-make -f Makefile.scikeystone eso-apply-externalsecrets
-make -f Makefile.scikeystone eso-status
+kubectl patch keystonestack keystone -n monsoon3 --type=merge -p '{"spec":{"suspend":true}}'
+# ... validate new bundle in staging ...
+kubectl patch keystonestack keystone -n monsoon3 --type=merge -p '{"spec":{"suspend":false}}'
 ```
 
-Expected output after sync:
-```
-NAME                  STORE        READY   STATUS
-keystone-helm-values  vault-store  True    Secret synced
-rabbitmq-secrets      vault-store  True    Secret synced
-```
-<img width="965" height="242" alt="Screenshot 2026-09-07 at 16 24 07" src="https://github.wdf.sap.corp/user-attachments/assets/edc57ba2-39e4-402a-a368-2a78d1af5c42" />
-
-**Important notes:**
-- ESO v1 uses `apiVersion: external-secrets.io/v1` — `v1beta1` is NOT served
-- `ClusterSecretStore` shows `InvalidProviderConfig` initially if `vault-token` secret doesn't exist — it auto-recovers once the secret is created
-
----
-
-### Phase 4 — Deploy local RabbitMQ
-
-```bash
-make -f Makefile.scikeystone rabbitmq-deploy
-make -f Makefile.scikeystone rabbitmq-status
-```
-
-Uses `rabbitmq/rabbitmq-deployment.yaml` — a plain Kubernetes Deployment with the official `rabbitmq:3.13-management` image. No Bitnami (Bitnami restricted free DockerHub pulls after August 2025).
-
----
-
-### Phase 5 — OCM: pack, sign, push, and deploy Keystone
-
-This is the core of the OCM pipeline. It replaces the Concourse deploy task.
-MariaDB and Memcached are deployed as subcharts of the keystone Helm chart.
-
-#### 5a — One-time cluster prerequisites
-
-> Requires Phase 0 to be complete — `ocm-tls-cert-secret` copies a secret that only exists after the OCM controller is installed.
-
-```bash
-# Create the RSA public key secret used by ComponentVersion for signature verification
-make -f Makefile.scikeystone ocm-signing-secret
-
-# Copy TLS cert secret from ocm-system to monsoon3
-# (FluxDeployer auto-sets certSecretRef on the OCIRepository it creates)
-make -f Makefile.scikeystone ocm-tls-cert-secret
-```
-
-#### 5b — Package and patch the charts
-
-> Skip to 5c if both `charts/keystone-0.13.3.tgz` and `charts/openstack-seeder-0.1.0.tgz` already exist and are label-patched.
-
-```bash
-# Keppel login is required for helm dep update (pulls subchart deps from SAP's registry)
-# KEPPEL_USER and KEPPEL_TOKEN env vars must be set
-make -f Makefile.scikeystone keppel-login
-
-# Clone sapcc/helm-charts and package both charts
-make -f Makefile.scikeystone chart-clone-sapcc
-make -f Makefile.scikeystone chart-package-keystone   # packages + patches labels automatically
-make -f Makefile.scikeystone chart-package-seeder     # packages + patches labels automatically
-```
-
-Both packaging targets apply the same `| replace "+" "_"` label patch. Flux OCI appends `+<oci-digest>` to the chart version at deploy time, and Kubernetes rejects `+` in label values. The patch is required for both charts.
-
-The patch replaces `{{ .Chart.Version }}` with `{{ .Chart.Version | replace "+" "_" }}` in all
-chart templates. This is required because Flux OCI appends `+<oci-digest>` to the chart version
-(e.g. `0.13.3+f7345bba2a8c`), and Kubernetes rejects `+` in label values.
-
-Update `component-constructor.yaml` with the new version (component version, resource version, chart path).
-
-#### 5c — Build, sign, push
-
-```bash
-make -f Makefile.scikeystone ocm-fresh-push   # build CTF + sign + push to ghcr.io
-```
-
-Or step by step (from inside `sci-keystone-deployment/`):
-```bash
-# 1. Build
-rm -rf keystone-ctf
-ocm add componentversions \
-  --file keystone-ctf \
-  --create \
-  component-constructor.yaml
-
-# 2. Sign
-ocm sign componentversions \
-  --repo ctf::keystone-ctf \
-  --signature keystone-sig \
-  --private-key ocm/keystone-signing-key.pem \
-  ocm.software/sap/keystone
-
-# 3. Push  (requires GITHUB_TOKEN env var with write:packages scope)
-ocm \
-  --cred :type=OCIRegistry --cred :hostname=ghcr.io \
-  --cred username=sofiyadesaisap --cred password=$GITHUB_TOKEN \
-  transfer ctf \
-  --overwrite \
-  --copy-resources \
-  keystone-ctf \
-  oci://ghcr.io/sofiyadesaisap/keystone-ctf
-```
-
-**Note:** `--copy-resources` ensures the chart blob is uploaded into ghcr.io, not left as a reference pointing back to a local path. Without it the pushed component is broken.
-
-#### 5d — Deploy
-
-```bash
-make -f Makefile.scikeystone ocm-deploy
-make -f Makefile.scikeystone ocm-status
-```
-
-Expected reconciliation sequence:
-```
-ComponentVersion: keystone       READY=True  (fetched + signature verified)
-Resource: keystone-chart         READY=True  (keystone chart extracted as Snapshot)
-Resource: seeder-chart           READY=True  (seeder chart extracted as Snapshot)
-OCIRepository: keystone-chart    READY=True  (Flux source → keystone Snapshot)
-OCIRepository: seeder-chart      READY=True  (Flux source → seeder Snapshot)
-HelmRelease: keystone            READY=True  Helm install succeeded
-HelmRelease: openstack-seeder    READY=True  Helm install succeeded (after keystone Ready)
-```
-<img width="2014" height="526" alt="Screenshot 2026-09-07 at 15 26 30" src="https://github.wdf.sap.corp/user-attachments/assets/e480db71-5500-44f3-a02b-9ef27db70916" />
-
-All pods when healthy:
-```
-keystone-api-xxx          3/3 Running
-keystone-cron-xxx         2/2 Running
-keystone-mariadb-xxx      3/3 Running
-keystone-memcached-xxx    2/2 Running
-keystone-mysql-metrics-xx 1/1 Running
-keystone-job-migration    0/2 Completed
-keystone-job-bootstrap    0/2 Completed
-```
-<img width="869" height="201" alt="Screenshot 2026-09-07 at 16 00 44" src="https://github.wdf.sap.corp/user-attachments/assets/671f64c0-de9f-433f-9cee-506ae419ed8d" />
-
----
-
-### Phase 5e — Unset immutable roles (one-time, after first bootstrap)
-
-Keystone's bootstrap creates `admin`, `member`, `reader`, `service`, `manager` roles marked as **immutable**. The openstack-seeder (Phase 6) tries to update their descriptions and gets HTTP 403. This must be fixed before deploying the seeder.
-
-```bash
-# In one terminal — keep running
-make -f Makefile.scikeystone keystone-port-forward
-
-# In another terminal
-make -f Makefile.scikeystone fix-immutable-roles
-```
-
----
-
-### Phase 6 — openstack-seeder (OCM-managed, deploys automatically)
-
-The seeder is now bundled in the same OCM component as Keystone and deployed by the `openstack-seeder` FluxDeployer in `ocm/keystone-ocm-deploy.yaml`. It deploys automatically after `kubectl apply -f ocm/keystone-ocm-deploy.yaml` in Phase 5d — no separate step needed.
-
-The FluxDeployer has `dependsOn: keystone`, so Flux waits for the Keystone HelmRelease to be Ready before installing the seeder.
-
-Check seeder status:
-```bash
-make -f Makefile.scikeystone seeder-status
-make -f Makefile.scikeystone seeder-logs
-```
-<img width="3324" height="1029" alt="Screenshot 2026-09-07 at 16 43 14" src="https://github.wdf.sap.corp/user-attachments/assets/9a114cbe-538f-49a6-b49d-486f238485c7" />
-
-If the seeder pod crashes during seeding — delete the pod, it retries automatically.
-
----
-
-### Phase 7 — Domain seeding
-
-```bash
-make -f Makefile.scikeystone seed-domains
-make -f Makefile.scikeystone seed-status
-```
-
----
-
-### Phase 8 — Keystone policy update (cloudAdminProjectId)
-
-After seeding, retrieve the `ccadmin/cloud_admin` project ID:
-
-```bash
-make -f Makefile.scikeystone keystone-port-forward &
-# Set OS_* env vars from the keystone-helm-values secret
-make -f Makefile.scikeystone get-cloudadmin-project-id
-```
-
-Update `api.cloudAdminProjectId` in `ocm/keystone-ocm-deploy.yaml` (in the FluxDeployer values),
-then re-apply:
-
-```bash
-make -f Makefile.scikeystone ocm-deploy
-```
-<img width="816" height="355" alt="Screenshot 2026-09-07 at 17 10 48" src="https://github.wdf.sap.corp/user-attachments/assets/b144d7d4-d878-4e93-a52a-ab49b2ae2a12" />
-
----
-
-## Upgrading or Downgrading Keystone
-
-To deploy a different chart version (e.g. `0.14.0`):
-
-**1. Get the new chart**
-```bash
-# Update KEYSTONE_VERSION in Makefile.scikeystone
-make -f Makefile.scikeystone chart-clone-sapcc
-make -f Makefile.scikeystone chart-package-keystone   # packages + patches in one step
-```
-
-**2. Update `component-constructor.yaml`** — bump version in 3 places:
-- `components[0].version`
-- `components[0].resources[0].version`
-- `components[0].resources[0].input.path` (chart filename)
-
-**3. Build, sign, push**
-```bash
-make -f Makefile.scikeystone ocm-fresh-push
-```
-
-**4. Update `ocm/keystone-ocm-deploy.yaml`** — bump version in 2 places:
-- `ComponentVersion.spec.version.semver`
-- `Resource.spec.sourceRef.resourceRef.version`
-
-**5. Apply**
-```bash
-make -f Makefile.scikeystone ocm-deploy
-make -f Makefile.scikeystone ocm-status
-```
-
-The OCM controller detects the new semver, fetches and verifies it, and Flux upgrades the HelmRelease automatically.
-
-**If the upgrade gets stuck** (HelmRelease stuck in terminal error):
+**If the upgrade gets stuck** (HelmRelease in terminal error):
 ```bash
 make -f Makefile.scikeystone ocm-fresh-install
 ```
 
 ---
 
-## Concourse → OCM+Flux step mapping
+## Concourse → this guide step mapping
 
 | Concourse step | This guide |
 |---|---|
-| Generate admin password → update `keystone.yaml` | `make vault-populate` |
-| Update DB/rabbitmq passwords | `make vault-populate` |
-| `run make` to update Concourse pipeline | Not needed |
-| Run Concourse deploy task for Keystone | `make ocm-fresh-push && make ocm-deploy` |
-| Add region to openstack-seeder | `make seeder-helm-deploy` |
-| Run Concourse seeder pipeline | Seeder runs automatically as K8s operator |
-| `kubectl get openstackseeds` | `make seeder-status` |
-| Run domain-seeds pipeline | `make seed-domains` |
-| Get `cloud_admin` project ID → redeploy | `make get-cloudadmin-project-id` → update FluxDeployer values → `make ocm-deploy` |
+| Generate admin password → update `keystone.yaml` | Automated — `deploy-cluster.sh` Step 6c |
+| Update DB/rabbitmq passwords | Automated — `deploy-cluster.sh` Step 6c |
+| Run Concourse deploy task | `./ocm/deploy-cluster.sh` |
+| Keystone bootstrap (admin user) | Automated — `deploy-cluster.sh` Step 9b |
+| Unset immutable roles | Automated — `deploy-cluster.sh` Step 9b |
+| Run seeder pipeline | Automated — openstack-seeder HelmRelease via kro |
+| `kubectl get openstackseeds` | `make -f Makefile.scikeystone seeder-status` |
+| Get `cloud_admin` project ID → redeploy | Automated — `deploy-cluster.sh` Step 9c |
 
 ---
 
@@ -569,57 +374,66 @@ make -f Makefile.scikeystone ocm-fresh-install
 
 | Issue | Root Cause | Fix |
 |---|---|---|
-| `vault-init` timed out waiting for `condition=Ready` | Vault readiness probe always fails when sealed | Wait for `status.phase=Running` instead |
-| ESO `ClusterSecretStore` `InvalidProviderConfig` | `vault-token` secret didn't exist when ESO first validated | Run `make vault-token-secret` before `eso-apply-clusterstore` |
-| ESO CRD `v1beta1` not served | Installed ESO version only serves `v1` | Use `apiVersion: external-secrets.io/v1` in all ESO manifests |
-| RabbitMQ `Init:ImagePullBackOff` | Bitnami restricted free DockerHub pulls after Aug 2025 | Switch to plain Deployment with `rabbitmq:3.13-management` official image |
-| RabbitMQ PVC stuck in `creating` | OpenStack Cinder volume creation flaky | Disable persistence (no PVC needed for test) |
+| Vault `vault-init` timed out waiting for `condition=Ready` | Vault readiness probe always fails when sealed | Wait for `status.phase=Running` instead |
+| ESO `ClusterSecretStore` `InvalidProviderConfig` | `vault-token` secret didn't exist when ESO first validated | Run vault-token-secret before eso-apply-clusterstore |
+| RabbitMQ `Init:ImagePullBackOff` | Bitnami restricted free DockerHub pulls after Aug 2025 | Switch to official `rabbitmq:3.13-management` image |
+| MariaDB crash loop (4 restarts) | Default CPU limit 250m caused `mariadb-admin status --timeout=5s` probe to time out under 32 Apache worker connections | Raise limits: `cpu: 1`, `memory: 1Gi` in `mariadb.resources` |
 
 ### OCM
 
 | Issue | Root Cause | Fix |
 |---|---|---|
 | `normalization algorithm "jsonNormalisation/v4alpha1" is unknown` | OCM controller supports only v1/v2/v3 | Re-sign with `--normalization jsonNormalisation/v3` |
-| `ComponentVersion.metadata.labels: Invalid value: "keppel.eu-de-1.cloud.sap/..."` | OCM controller stores component descriptor as K8s CR; slashes in label values are invalid | Remove the `source` label from `component-constructor.yaml` |
-| `Resource: keystone-chart not found` | Resource CR had `extraIdentity.helmChart: keystone` but component descriptor resource has no such identity | Remove `extraIdentity:` block from Resource CR `resourceRef` |
-| OCM controller cached old chart content for same version | Controller caches by version string; re-pushing same version doesn't force re-fetch | Bump `KEYSTONE_VERSION` (e.g. `0.13.2` → `0.13.3`) whenever chart content changes |
-| `ocm-registry-tls-certs secret not found` in `monsoon3` | FluxDeployer auto-sets `certSecretRef` on the OCIRepository it creates, but only the `ocm-system` copy exists | Copy secret to target namespace: `make ocm-tls-cert-secret` |
+| OCM controller cached old chart for same version | Controller caches by version string | Bump version whenever chart content changes |
 
-### Helm chart / Flux
+### kro / Helm chart / Flux
 
 | Issue | Root Cause | Fix |
 |---|---|---|
-| `Invalid Value: "keystone-0.13.3+f7345bba2a8c"` in K8s labels | Flux OCI appends `+<oci-digest>` to chart version; `+` is invalid in label values | Patch all chart templates to `\| replace "+" "_"` on `Chart.Version` usages |
-| `artifact revision 0.13.3 does not match chart version 0.13.2` | Chart.yaml inside the tgz had old version | Update `Chart.yaml version:` before `helm package` |
-| Pre-upgrade hook deadlock (`keystone-job-creds-migrate`) | Pre-upgrade job needs secrets that were never created by a failed previous install | Delete stuck job + clear Helm history secrets + restart helm-controller |
-| HelmRelease stuck in `Running 'upgrade' action` past timeout | helm-controller goroutine frozen after many failed cycles | `make flux-restart-controller` |
-| `keystone-keep-image-pulled` DaemonSet blocks `--wait` | One DaemonSet pod can't schedule due to insufficient memory on Node 2 | Add `install.disableWait: true` and `upgrade.disableWait: true` to FluxDeployer |
-| `keystone-cron` stuck Pending — Insufficient memory | Default cron memory request (2Gi) exceeds available node memory | Override: `cron.resources.requests.memory: 200Mi` in FluxDeployer values |
+| `Invalid Value: "keystone-0.13.3+f7345bba2a8c"` in K8s labels | Flux OCI appends `+<digest>` to chart version; `+` invalid in label values | Patch chart templates with `\| replace "+" "_"` on `Chart.Version` |
+| `cannot marshal integer map key` in Flux post-renderer | `secret-fernet.yaml` renders Fernet key indices as bare integers (`0:`, `1:`); `yaml.v2 → json.Marshal` cannot handle `map[interface{}]interface{}` | Add `$patch: replace` kustomize postRenderer to clear `keystone-fernet.data` before marshal; ESO fills keys via `creationPolicy: Merge` |
+| Seeder HTTP 504 (Gateway Timeout) | keystone-api not Ready — MariaDB crash loop backed up Apache request queue | Fix MariaDB crash loop first (resource limits) |
+| Seeder HTTP 403 "Unable to update immutable role" | `keystone-manage bootstrap` creates roles with `options.immutable: true` | Obtain system-scoped token; PATCH each immutable role to `immutable: false` before seeder runs |
+| System-scoped token PATCH rejected (403) | First token was unscoped (no scope → not a system token) | Use `"scope":{"system":{"all":true}}` in auth request |
+| Fernet key `Incorrect padding` error in Keystone | Stripped `=` from base64 key; valid Fernet key is 44 chars with trailing `=` | Keep `=` padding in `_fernet_key()` |
+| Helm hook Job immutable `spec.template` on retry | ConfigMap hash changed between install attempts; Kubernetes rejects PATCH on existing Job | Delete hook Jobs before retry; Helm can CREATE fresh |
+| HelmRelease stuck in `Running 'upgrade'` past timeout | helm-controller goroutine frozen | `make -f Makefile.scikeystone flux-restart-controller` |
+| `keystone-cron` Pending — Insufficient memory | Default cron memory request (2Gi) exceeds available node memory | Override: `cron.resources.requests.memory: 128Mi` |
+
+### Seeder
+
+| Issue | Root Cause | Fix |
+|---|---|---|
+| Seeder HTTP 401 (no admin user) | `keystone-manage bootstrap` not run | Automated in deploy-cluster.sh Step 9b |
+| Seeder HTTP 403 (immutable roles) | Bootstrap creates immutable roles | Automated in deploy-cluster.sh Step 9b |
+| Seeder loops on retry after success | Old seeder pod didn't see the annotation trigger | Annotate `OpenstackSeed` to force immediate reconciliation |
 
 ---
 
 ## Troubleshooting
 
 ```bash
-make -f Makefile.scikeystone status              # all components
-make -f Makefile.scikeystone ocm-status          # OCM + HelmRelease status
-make -f Makefile.scikeystone vault-status        # vault seal status
+make -f Makefile.scikeystone status              # kro instances + all components
+make -f Makefile.scikeystone ocm-status          # OCM + HelmRelease + kro status
+make -f Makefile.scikeystone vault-status        # Vault seal status
 make -f Makefile.scikeystone eso-status          # ESO sync status
 make -f Makefile.scikeystone flux-watch          # live HelmRelease reconciliation
-make -f Makefile.scikeystone flux-restart-controller  # unfreeze stuck helm-controller
-make -f Makefile.scikeystone ocm-fresh-install   # clear Helm history + re-apply OCM manifests
+make -f Makefile.scikeystone flux-restart-controller   # unfreeze stuck helm-controller
+make -f Makefile.scikeystone ocm-fresh-install   # clear Helm history + re-apply kro instances
 make -f Makefile.scikeystone logs-keystone       # keystone-api logs
+make -f Makefile.scikeystone seeder-logs         # openstack-seeder logs
 ```
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| ComponentVersion `READY=False`, `manifest unknown` | Package not yet pushed or push failed | `make ocm-push` to re-push |
-| ComponentVersion `READY=False`, signature error | Wrong normalization algorithm or key mismatch | `make ocm-fresh-push` (rebuilds + re-signs) |
-| OCIRepository `secret 'monsoon3/ocm-registry-tls-certs' not found` | TLS cert not in target namespace | `make ocm-tls-cert-secret` |
-| HelmRelease stuck in `Running 'install/upgrade'` past timeout | helm-controller goroutine frozen | `make flux-restart-controller` |
-| HelmRelease `READY=False` terminal error after failed install | Stale Helm history prevents fresh install | `make ocm-fresh-install` |
-| `ClusterSecretStore` → `InvalidProviderConfig` | `vault-token` secret missing | `make vault-token-secret` then wait ~30s |
-| `ExternalSecret` not syncing | Vault sealed or wrong path | `make vault-status`, check Vault is unsealed |
-| `keystone-cron` Pending — Insufficient memory | Memory request too high for available nodes | Reduce `cron.resources.requests.memory` in FluxDeployer values |
-| `Table 'keystone.project' doesn't exist` on token request | MariaDB uses ephemeral storage (`persistence_claim.enabled: false`) — schema is lost on pod restart | Re-run: `kubectl exec -c keystone-api -- keystone-manage db_sync`, then `keystone-manage bootstrap`, then `fix-immutable-roles`, then `seeder-restart` |
-| `logs-keystone` / `seeder-logs` / `seeder-status` return no resources | Pod labels differ from selectors in Makefile targets | Use `kubectl get pods --show-labels` to find correct label; update Makefile |
+| `KeystoneStack` or `InfraStack` not Ready | kro dependency chain stalled | `kubectl describe keystonestack keystone -n monsoon3`; check OCM Resource Ready state |
+| OCM `Resource` not Ready | OCM Component not resolved or Keppel unreachable | `kubectl describe component keystone-component -n monsoon3`; verify Keppel connectivity |
+| `OCIRepository ArtifactFailed` | Digest mismatch or missing registry credentials | Verify bundle was transferred; check `keystone-ocm-registry-creds` |
+| `HelmRelease` stuck in `Running 'install/upgrade'` past timeout | helm-controller goroutine frozen | `make flux-restart-controller` |
+| `HelmRelease` terminal error after failed install | Stale Helm history | `make ocm-fresh-install` |
+| `ClusterSecretStore InvalidProviderConfig` | `vault-token` secret missing | `kubectl exec vault-0 -n vault -- vault status`; re-run vault-token-secret step |
+| `ExternalSecret` not syncing | Vault sealed or wrong path | Check `vault status`; verify Vault is unsealed |
+| Seeder HTTP 401 | Bootstrap not run | Re-run `deploy-cluster.sh` (idempotent — will run bootstrap) |
+| Seeder HTTP 403 on role update | Immutable bootstrap roles | `make fix-immutable-roles` (or re-run `deploy-cluster.sh`) |
+| MariaDB crash loop | Liveness probe timeout under load — resource limits too tight | Check `mariadb.resources.limits` in `keystone-kro-rgd.yaml`; must be `cpu: 1`, `memory: 1Gi` |
+| `Table 'keystone.project' doesn't exist` after MariaDB restart | MariaDB uses ephemeral storage — schema lost on restart | Add PVC; re-run `keystone-manage db_sync` then `keystone-manage bootstrap` |
