@@ -26,9 +26,11 @@ components:
       - name: vault-chart
         type: helmChart
         version: ${VAULT_VERSION}
-        access:
-          type: ociArtifact
-          imageReference: "sci-ocm-bundles.common.repositories.cloud.sap/charts/vault:${VAULT_VERSION}"
+        input:
+          type: file
+          path: charts/vault-${VAULT_VERSION}.tgz
+          mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+          compress: false
 
       - name: vault-image
         type: ociArtifact
@@ -57,9 +59,11 @@ components:
       - name: eso-chart
         type: helmChart
         version: ${ESO_VERSION}
-        access:
-          type: ociArtifact
-          imageReference: "sci-ocm-bundles.common.repositories.cloud.sap/charts/external-secrets:${ESO_VERSION}"
+        input:
+          type: file
+          path: charts/external-secrets-${ESO_VERSION}.tgz
+          mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+          compress: false
 
       - name: eso-image
         type: ociArtifact
@@ -81,9 +85,11 @@ components:
       - name: rabbitmq-chart
         type: helmChart
         version: ${RABBITMQ_VERSION}
-        access:
-          type: ociArtifact
-          imageReference: "sci-ocm-bundles.common.repositories.cloud.sap/charts/rabbitmq:${RABBITMQ_VERSION}"
+        input:
+          type: file
+          path: charts/rabbitmq-${RABBITMQ_VERSION}.tgz
+          mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+          compress: false
 
       - name: rabbitmq-image
         type: ociArtifact
