@@ -134,8 +134,19 @@ jobs:
 
       - name: Push charts to JFrog OCI
         run: |
-          helm push charts/keystone-${KEYSTONE_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
-          helm push charts/openstack-seeder-${SEEDER_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
+          _push_if_missing() {
+            local file=$1 name=$2 version=$3
+            if helm pull "oci://${CENTRAL_REGISTRY}/charts/${name}" --version "${version}" \
+                 --destination /tmp/check-${name}/ 2>/dev/null; then
+              echo "charts/${name}:${version} already in JFrog — skipping push"
+            else
+              helm push "${file}" "oci://${CENTRAL_REGISTRY}/charts/"
+              echo "Pushed ${name}:${version}"
+            fi
+          }
+          mkdir -p /tmp/check-keystone /tmp/check-seeder
+          _push_if_missing charts/keystone-${KEYSTONE_VERSION}.tgz keystone "${KEYSTONE_VERSION}"
+          _push_if_missing charts/openstack-seeder-${SEEDER_VERSION}.tgz openstack-seeder "${SEEDER_VERSION}"
 
       - name: Expose charts to OCM (symlink repo-root charts/ into ocm/)
         run: ln -sf "$(pwd)/charts" ocm/charts
@@ -309,9 +320,20 @@ jobs:
 
       - name: Push app charts to JFrog OCI
         run: |
-          helm push charts/vault-${VAULT_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
-          helm push charts/external-secrets-${ESO_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
-          helm push charts/rabbitmq-${RABBITMQ_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts/
+          _push_if_missing() {
+            local file=$1 name=$2 version=$3
+            if helm pull "oci://${CENTRAL_REGISTRY}/charts/${name}" --version "${version}" \
+                 --destination /tmp/check-${name}/ 2>/dev/null; then
+              echo "charts/${name}:${version} already in JFrog — skipping push"
+            else
+              helm push "${file}" "oci://${CENTRAL_REGISTRY}/charts/"
+              echo "Pushed ${name}:${version}"
+            fi
+          }
+          mkdir -p /tmp/check-vault /tmp/check-eso /tmp/check-rabbitmq
+          _push_if_missing charts/vault-${VAULT_VERSION}.tgz vault "${VAULT_VERSION}"
+          _push_if_missing charts/external-secrets-${ESO_VERSION}.tgz external-secrets "${ESO_VERSION}"
+          _push_if_missing charts/rabbitmq-${RABBITMQ_VERSION}.tgz rabbitmq "${RABBITMQ_VERSION}"
 
       - name: Expose charts to OCM (symlink repo-root charts/ into ocm/)
         run: ln -sf "$(pwd)/charts" ocm/charts
