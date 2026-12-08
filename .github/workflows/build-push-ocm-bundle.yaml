@@ -68,6 +68,11 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
 
+      - name: Login to JFrog OCI (for helm push)
+        run: |
+          echo "${{ secrets.ARTIFACTORY_TOKEN }}" | helm registry login "${CENTRAL_REGISTRY}" \
+            -u "${{ secrets.ARTIFACTORY_USER }}" --password-stdin
+
       - name: Configure OCM credentials for JFrog
         run: |
           jq -n \
@@ -127,6 +132,22 @@ jobs:
           helm package $TMPDIR/openstack-seeder --destination charts/
           rm -rf $TMPDIR
           echo "Patched openstack-seeder-${SEEDER_VERSION}.tgz"
+
+      - name: Push charts to JFrog OCI
+        run: |
+          mkdir -p /tmp/check
+          if ! helm pull "oci://${CENTRAL_REGISTRY}/charts/keystone" --version "${KEYSTONE_VERSION}" --destination /tmp/check/ 2>/dev/null; then
+            helm push charts/keystone-${KEYSTONE_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts
+            echo "Pushed keystone:${KEYSTONE_VERSION}"
+          else
+            echo "keystone:${KEYSTONE_VERSION} already in JFrog — skipping push"
+          fi
+          if ! helm pull "oci://${CENTRAL_REGISTRY}/charts/openstack-seeder" --version "${SEEDER_VERSION}" --destination /tmp/check/ 2>/dev/null; then
+            helm push charts/openstack-seeder-${SEEDER_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts
+            echo "Pushed openstack-seeder:${SEEDER_VERSION}"
+          else
+            echo "openstack-seeder:${SEEDER_VERSION} already in JFrog — skipping push"
+          fi
 
       - name: Expose charts to OCM (symlink repo-root charts/ into ocm/)
         run: ln -sf "$(pwd)/charts" ocm/charts
@@ -208,6 +229,11 @@ jobs:
 
       - name: Install cosign
         uses: sigstore/cosign-installer@dc72c7d5c4d10cd6bcb8cf6e3fd625a9e5e537da # v3.7.0
+
+      - name: Login to JFrog OCI (for helm push)
+        run: |
+          echo "${{ secrets.ARTIFACTORY_TOKEN }}" | helm registry login "${CENTRAL_REGISTRY}" \
+            -u "${{ secrets.ARTIFACTORY_USER }}" --password-stdin
 
       - name: Configure OCM credentials for JFrog
         run: |
@@ -292,6 +318,28 @@ jobs:
             --destination /tmp/ocm-ctrl/
           mv /tmp/ocm-ctrl/*.tgz charts/ocm-controller-${OCM_CONTROLLER_VERSION}.tgz
           echo "Pulled ocm-controller-${OCM_CONTROLLER_VERSION}.tgz"
+
+      - name: Push app charts to JFrog OCI
+        run: |
+          mkdir -p /tmp/check
+          if ! helm pull "oci://${CENTRAL_REGISTRY}/charts/vault" --version "${VAULT_VERSION}" --destination /tmp/check/ 2>/dev/null; then
+            helm push charts/vault-${VAULT_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts
+            echo "Pushed vault:${VAULT_VERSION}"
+          else
+            echo "vault:${VAULT_VERSION} already in JFrog — skipping push"
+          fi
+          if ! helm pull "oci://${CENTRAL_REGISTRY}/charts/external-secrets" --version "${ESO_VERSION}" --destination /tmp/check/ 2>/dev/null; then
+            helm push charts/external-secrets-${ESO_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts
+            echo "Pushed external-secrets:${ESO_VERSION}"
+          else
+            echo "external-secrets:${ESO_VERSION} already in JFrog — skipping push"
+          fi
+          if ! helm pull "oci://${CENTRAL_REGISTRY}/charts/rabbitmq" --version "${RABBITMQ_VERSION}" --destination /tmp/check/ 2>/dev/null; then
+            helm push charts/rabbitmq-${RABBITMQ_VERSION}.tgz oci://${CENTRAL_REGISTRY}/charts
+            echo "Pushed rabbitmq:${RABBITMQ_VERSION}"
+          else
+            echo "rabbitmq:${RABBITMQ_VERSION} already in JFrog — skipping push"
+          fi
 
       - name: Expose charts to OCM (symlink repo-root charts/ into ocm/)
         run: ln -sf "$(pwd)/charts" ocm/charts

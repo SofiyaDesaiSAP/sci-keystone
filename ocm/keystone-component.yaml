@@ -27,20 +27,16 @@ components:
       - name: keystone-chart
         type: helmChart
         version: ${KEYSTONE_VERSION}
-        input:
-          type: file
-          path: charts/keystone-${KEYSTONE_VERSION}.tgz
-          mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
-          compress: false
+        access:
+          type: ociArtifact
+          imageReference: "sci-ocm-bundles.common.repositories.cloud.sap/charts/keystone:${KEYSTONE_VERSION}"
 
       - name: seeder-chart
         type: helmChart
         version: ${SEEDER_VERSION}
-        input:
-          type: file
-          path: charts/openstack-seeder-${SEEDER_VERSION}.tgz
-          mediaType: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
-          compress: false
+        access:
+          type: ociArtifact
+          imageReference: "sci-ocm-bundles.common.repositories.cloud.sap/charts/openstack-seeder:${SEEDER_VERSION}"
 
       # Container images — bundled so `ocm transfer --copy-resources` copies them
       # from source registries (Keppel/GHCR) to the target (on-site RBSC) preserving
