@@ -26,6 +26,7 @@ on:
       - 'ocm/deploy/infra-kro-rgd.yaml'
       - 'versions.env'
       - 'Makefile.scikeystone'
+      - '.github/workflows/build-push-ocm-bundle.yaml'
 
 permissions:
   contents: read
