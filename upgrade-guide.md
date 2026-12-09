@@ -242,6 +242,153 @@ kubectl patch infrastack infra -n monsoon3 --type=merge \
 
 ---
 
+## Downgrade
+
+Downgrades are significantly more complex than upgrades due to three layers of protection that
+must each be handled deliberately:
+
+1. **OCM semver constraint** — `semver: ">=X.Y.Z"` picks the HIGHEST available version in Keppel.
+   Pushing a lower version without removing the higher one has no effect.
+2. **OCM downgrade protection** — The OCM controller blocks a component from being lowered:
+   `component version cannot be downgraded from X to Y`. Component CRs must be deleted and
+   recreated to bypass this.
+3. **Helm Job immutability** — The keystone migration Job (`helm.sh/hook: post-upgrade`) persists
+   after the previous deployment. When Helm tries to apply the new lower version's Job, the
+   `spec.template` patch fails with "field is immutable". Must be deleted before the downgrade.
+
+### Step 1 — Build the lower version bundles
+
+Lower the versions in `versions.env` (and bump `INFRA_VERSION` for infra sub-component changes):
+
+```bash
+KEYSTONE_VERSION=0.13.2
+VAULT_VERSION=0.28.0
+ESO_VERSION=0.10.6
+INFRA_VERSION=1.2.4   # must increment even when going lower on sub-components
+```
+
+Also update the semver constraints in the instance files so kro regenerates the right Component CRs:
+
+```yaml
+# ocm/deploy/keystone-instance.yaml
+keystoneChartVersion: "0.13.2"
+
+# ocm/deploy/infra-instance.yaml
+vaultChartVersion: "0.28.0"
+esoChartVersion: "0.10.6"
+```
+
+Commit and push — CI builds and transfers the lower version bundles to JFrog and Keppel.
+
+### Step 2 — Remove the higher versions from Keppel (downgrade only)
+
+This step has no equivalent in a normal upgrade — when upgrading, old lower versions in Keppel
+are harmless because OCM always picks the highest match. For a downgrade the opposite is the
+problem: OCM still picks the higher version even after the lower one lands, so the higher one
+must be removed first.
+
+The OCM controller always picks the highest semver matching the constraint. Even after the lower
+version lands in Keppel, OCM will stay on the higher version as long as it exists there.
+
+Delete the higher component descriptor tags from Keppel via the Keppel UI or API:
+
+```
+keppel.eu-nl-1.cloud.sap → component-descriptors/ocm.software/sap/keystone       → delete 0.13.3
+keppel.eu-nl-1.cloud.sap → component-descriptors/ocm.software/sap/keystone/core  → delete 0.13.3
+```
+
+For infra, the top-level `ocm.software/sap/keystone/infra` version went UP (1.2.3 → 1.2.4), so
+OCM picks the new one automatically — no deletion needed. Only delete sub-component tags
+(`vault`, `eso`) if their standalone tags exist and cause conflicts.
+
+### Step 3 — Bypass OCM downgrade protection
+
+The OCM controller has a built-in guard: it will not lower a Component CR that already has a
+higher resolved version. The error looks like:
+
+```
+terminal error: component version cannot be downgraded from version 0.13.3 to version 0.13.2
+```
+
+**You must delete the Resource CRs first** (they hold finalizers on the Component CRs), then
+delete the Component CRs. kro will regenerate all of them fresh with no prior version state.
+
+```bash
+# 1. Delete Resource CRs to release Component CR finalizers
+kubectl delete resource.delivery.ocm.software \
+  keystone-chart-resource seeder-chart-resource \
+  vault-chart-resource eso-chart-resource rabbitmq-chart-resource \
+  -n monsoon3
+
+# Wait for all Resource CRs to be gone
+kubectl get resource.delivery.ocm.software -n monsoon3
+
+# 2. Delete Component CRs (safe now that Resource CRs are gone)
+kubectl delete component.delivery.ocm.software \
+  keystone-component vault-component eso-component rabbitmq-component \
+  -n monsoon3
+
+# 3. Confirm kro regenerated everything (~30-60s)
+kubectl get resource.delivery.ocm.software -n monsoon3
+kubectl get component.delivery.ocm.software -n monsoon3
+```
+
+If a Component CR gets stuck in `Terminating` after step 2, a Resource CR is still referencing
+it. Identify which one and delete it:
+
+```bash
+kubectl describe component.delivery.ocm.software <stuck-component> -n monsoon3 | grep "resources are still referencing"
+kubectl delete resource.delivery.ocm.software <blocking-resource-name> -n monsoon3
+```
+
+### Step 4 — Delete the keystone migration Job
+
+The keystone chart has a `helm.sh/hook: post-install, post-upgrade` migration Job. Because it
+lacks `helm.sh/hook-delete-policy: before-hook-creation`, Helm patches the existing Job instead
+of recreating it — which fails with "field is immutable" on `spec.template`.
+
+Before Flux retries the downgrade, delete the Job:
+
+```bash
+# List migration jobs (name contains image tag)
+kubectl get job -n monsoon3 | grep migration
+
+# Delete the existing one
+kubectl delete job <keystone-job-migration-...> -n monsoon3
+```
+
+### Step 5 — Reset Flux if retries are exhausted
+
+If the downgrade attempt fails multiple times before you delete the Job, Flux exhausts its
+remediation retries (`Retries: 3`) and stops trying. The HelmRelease enters `Stalled` state:
+
+```
+Message: Failed to upgrade after 4 attempt(s)
+Reason:  RetriesExceeded
+```
+
+The annotation `reconcile.fluxcd.io/requestedAt` forces a reconciliation but does NOT reset the
+failure counter. Use the Flux CLI to reset:
+
+```bash
+flux reconcile helmrelease keystone -n monsoon3 --reset
+```
+
+Flux will then attempt the upgrade again. As long as the migration Job was deleted first
+(Step 4), the upgrade will succeed.
+
+### Verify downgrade complete
+
+```bash
+kubectl get helmrelease -n monsoon3
+# All True, versions matching the lower targets
+
+helm list -n monsoon3
+# Confirms the actual running Helm chart versions
+```
+
+---
+
 ## Rollback
 
 ### Option A — Helm rollback (fastest, in-place)
